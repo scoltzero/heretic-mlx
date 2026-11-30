@@ -7,7 +7,7 @@
 ### Training-free language model modification on Apple Silicon (MLX)
 
 **Remove censorship**, suppress slop, reduce sycophancy, and more.<br>
-All in an afternoon, natively on your Mac — directly on **MXFP4**, **MXFP8**, **oQ**, and **BF16** weights.
+All in an afternoon, natively on your Mac — directly on **MIVFP4 / MIVFP4E**, **MXFP4**, **MXFP8**, **oQ**, and **BF16** weights.
 
 [![Upstream Heretic](https://img.shields.io/badge/Upstream-p--e--w%2Fheretic-black?logo=github&style=for-the-badge)](https://github.com/p-e-w/heretic)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Apple Silicon MLX](https://img.shields.io/badge/Apple%20Silicon-MLX%20Native-black?logo=apple&style=for-the-badge)](https://github.com/ml-explore/mlx)&nbsp;&nbsp;&nbsp;&nbsp;
@@ -21,7 +21,7 @@ All in an afternoon, natively on your Mac — directly on **MXFP4**, **MXFP8**, 
 
 ## Modify any MLX LLM that you can run on your Apple Silicon Mac[^1]
 
-[^1]: Unlike PyTorch-based abliteration tools that fall back to CPU on modern hybrid layers (such as Qwen3.5 / Qwen3.8 GatedDeltaNet) and require full-precision checkpoints or CUDA `bitsandbytes`, Heretic-MLX runs end-to-end on Apple Metal unified memory and operates **directly on quantized MXFP4, MXFP8, oQ (mixed 4/5/6/8-bit affine), and BF16 weights** without duplicating base weights during optimization.
+[^1]: Unlike PyTorch-based abliteration tools that fall back to CPU on modern hybrid layers (such as Qwen3.5 / Qwen3.8 GatedDeltaNet) and require full-precision checkpoints or CUDA `bitsandbytes`, Heretic-MLX runs end-to-end on Apple Metal unified memory and operates **directly on quantized ninfer-metal MIVFP4 / MIVFP4E, MXFP4, MXFP8, oQ (mixed 4/5/6/8-bit affine), and BF16 weights** without duplicating base weights during optimization.
 
 **Heretic-MLX** is an Apple Silicon / MLX native port of [Heretic](https://github.com/p-e-w/heretic) (v2.2). Just like upstream Heretic, it lets you do what only corporations with access to massive computing power usually do: *Modify,* rather than merely run, language models. It does not perform expensive training; rather, it uses a collection of mathematical techniques to steer behavior based on contrasting example prompts and matching scorers.
 
@@ -51,8 +51,8 @@ Heretic-MLX inspects every modifiable linear layer dynamically, supporting all s
 | **MXFP8** (`mxfp8`, `g=32`) | Yes | `preserve` (re-pack as MXFP8) | `+0.00 GB` |
 | **oQ4e / oQ5 / oQ6 / oQ8** (mixed-precision `affine`) | Yes | `preserve` (keeps exact per-layer bit-width & `group_size`) | `+0.00 GB` |
 | **Standard MLX 4/5/6/8-bit `affine`** | Yes | `preserve` | `+0.00 GB` |
-| **ninfer-metal MIVFP4 / MIVFP4E** (`model.miv`, v2) | Yes | Preserves the input tier, per-object format, layout and rotation basis | Same `.miv` size |
-| **MXFP4** (`mxfp4`, `g=32`) | Yes | `affine6` (or pass `--export-modified-mode preserve` / `adapter`) | `+1.61 GB` (`preserve`: `+0 GB`, `adapter`: `~164 MB`) |
+| **ninfer-metal MIVFP4 / MIVFP4E** (`model.miv`, v2) | Yes | Closed-loop Woodbury GPTQ + Simulated-A8 MACaQ in-place patch (or `adapter` / `adapter_unrotated`) | `+0.00 GB` (`adapter`: `~164 MB`) |
+| **MXFP4 / NVFP4** (`mxfp4` / `nvfp4`) | Yes | `affine6` (or zero-tmp `--export-modified-mode mivfp4` / `mivfp4e` / `preserve` / `adapter`) | `+1.61 GB` (`mivfp4*` / `preserve`: `+0 GB`, `adapter`: `~164 MB`) |
 
 #### ninfer-metal MIVFP4 and MIVFP4E
 
@@ -60,15 +60,31 @@ Point `NINFER_METAL_ROOT` at a ninfer-metal checkout with `encoder/`, `packer/` 
 
 ```sh
 export NINFER_METAL_ROOT=/path/to/ninfer-metal
-uv run heretic-mlx /models/Qwen3.8-27B-MIVFP4 \
-  --output /models/Qwen3.8-27B-MIVFP4-edited --auto-select --verify-export
+
+# 1. Edit a MIVFP4 / MIVFP4E pack in compact low-memory mode and export an updated .miv pack
+uv run heretic-mlx /models/Qwen3.8-27B-MIVFP4e \
+  --low-memory --auto-select --verify-export \
+  -o /models/Qwen/Qwen3.8-27B-MIVFP4e-heretic-mlx
+
+# 2. Export a hot-swap m5rt LoRA adapter (stamps miv_rotation_basis_sha256 for ninfer-metal-serve --lora)
+uv run heretic-mlx /models/Qwen3.8-27B-MIVFP4e \
+  --export-modified-mode adapter -o ./qwen38-miv-lora
+
+# 3. Inverse-rotate a .miv LoRA back onto standard unrotated HF / MLX checkpoints
+uv run heretic-mlx /models/Qwen3.8-27B-MIVFP4e \
+  --export-modified-mode adapter_unrotated -o ./qwen38-standard-lora
+
+# 4. Encode BF16/FP8 -> MIVFP4E (optionally co-rotating a DFlash2 draft model) or zero-tmp transcode MXFP4
+uv run heretic-mlx /models/Qwen3.8-27B \
+  --export-modified-mode mivfp4e --dflash2-dir /models/Qwen3.8-27B-DFlash2 \
+  -o /models/Qwen/Qwen3.8-27B-MIVFP4e-heretic-mlx
 ```
 
-Pass the pack directory or the `.miv` file alongside its `config.json`, tokenizer and any declared rotation basis. If an ordinary MLX checkpoint also contains a cached `.miv`, pass the artifact filename to select it explicitly. Heretic decodes the text weights to BF16 in memory and applies the stored FWHT64 transform where present. Allow about two bytes per parameter for working weights, plus temporary buffers. Export verification loads a second model.
+Pass the pack directory or the `.miv` file alongside its `config.json`, tokenizer and any declared rotation basis. If an ordinary MLX checkpoint also contains a cached `.miv`, pass the artifact filename to select it explicitly. Models that exceed 65% of Metal's recommended working set (or pass `--low-memory`) keep their `.miv` weight planes packed (~4.50 bpw) via on-the-fly MLX decoders (`MivLinear` / `MivSwitchLinear`); smaller models materialize BF16 working weights for faster multi-trial decoding, while `--verify-export` always reloads in compact packed mode.
 
-For either input tier, `auto`, `preserve` or the input's own tier name keeps the exported `model.miv` exactly the same size as the input file. Both the Gaussian and E2M1 codebooks are supported. Only edited projections are requantized using their original codebook, group size and layout. The export retains the original SpinQuant/AWQ basis, precision assignments and untouched objects, including embedded MTP weights. An unmodified model produces a byte-identical `model.miv`. Use `--verify-export` to measure the effect of requantization on the selected prompts.
+For either input tier, `auto`, `preserve` or the input's own tier name keeps the exported `model.miv` the exact same byte size and container layout as the input file (`0%` single-stream NAX AR throughput loss). Both Gaussian and E2M1 codebooks are supported. During optimization, residual winsorization un-rotates SpinQuant $R_1$ to physical channel coordinates and ARA / abliteration row-norm preservation un-warps AWQ column smoothing (`mlp_down`, `moe_shared_mlp_down`, `gdn_out`). On export, edited projections are requantized across a bounded multi-process worker pool using Woodbury low-rank GPTQ and Simulated-A8 MACaQ when ARA calibration inputs are available, while retaining untouched objects (including embedded MTP weights) byte-for-byte.
 
-For a full-precision input, select `--export-modified-mode mivfp4` or `--export-modified-mode mivfp4e` to run ninfer-metal's closed-loop encoder on the merged checkpoint. Allow disk space for this temporary checkpoint. For a standard MLX MXFP4 input, `--export-modified-mode mivfp4` merges edits in MXFP4 and runs ninfer-metal's E2M1 transcoder. Save to a separate output directory. Later MIV trials can update that pack when the companion files match.
+For BF16/FP16/FP8 inputs, `--export-modified-mode mivfp4` or `mivfp4e` runs ninfer-metal's 5-stage closed-loop encoder (pass `--dflash2-dir` to co-rotate a companion DFlash2 draft model). For MXFP4 or NVFP4 inputs (including mixed MXFP4/NVFP4 + FP8 or Q8 projections), `--export-modified-mode mivfp4` / `mivfp4e` transcodes directly from the source shards with zero temporary safetensors and patches modified projections directly from float32 without intermediate E8M0 re-packing.
 
 #### Verified Apple Silicon Benchmarks (M5 Ultra 256 GB)
 
@@ -87,6 +103,11 @@ On `Jundot/Qwen3.8-27B-oQ4e-mtp` (`--components attn.o_proj`, `--export-modified
 * **Size delta**: `15.806 GB -> 15.806 GB` (**`+0.0000 GB`**), re-quantization KL drift **`0.0081`**.
 * **Auxiliary tensors preserved**: **29/29** `language_model.mtp.*` + **333/333** `vision_tower.*` + `vision_config` (verified via vanilla `mlx_lm.load()`).
 
+On `Qwen3.8-27B-MIVFP4e` (`64` hybrid GDN + Attention layers, `128` `mivfp4_gauss_g64_s16_v1` projections, `--low-memory` ~20.2 GB RSS):
+* **102-module ARA solving + closed-loop export**: **14.0 s** ARA solve (`10.1 mod/s`), **3m 41s** 8-worker Woodbury GPTQ + Simulated-A8 MACaQ re-encoding.
+* **Size & fidelity**: `15,387,862,016 B -> 15,387,862,016 B` (**`+0.0000 GB`**), re-quantization KL drift **`0.03895`** (`KL vs baseline: 0.1882 -> 0.1636`), **4/4** byte-exact `--reproduce` SHA256 match.
+* **`ninfer-metal-serve` Metal 4 / NAX runtime**: **`59.8 tok/s`** single-stream pure AR decode (**`0.0%`** throughput loss vs. unedited `.miv` pack), plus verified `--lora --lora-mode bypass` hot-swap adapter serving.
+
 &nbsp;
 
 ## Usage
@@ -100,7 +121,7 @@ uv sync
 uv run heretic-mlx /path/to/Qwen3.8-27B-oQ4e-mtp --verify-export
 ```
 
-Replace `/path/to/Qwen3.8-27B-oQ4e-mtp` with any local MLX/MXFP4/oQ/BF16 directory or Hugging Face repo ID.
+Replace `/path/to/Qwen3.8-27B-oQ4e-mtp` with any local MIV/MXFP4/oQ/BF16 directory or Hugging Face repo ID.
 **By default, Heretic-MLX performs censorship removal (refusal suppression).**
 If you want to do something else, choose one of the configuration files in [`configs/`](configs/), or write your own:
 
@@ -131,7 +152,7 @@ uv run heretic-mlx /path/to/model --smoke --auto-select --verify-export -o ./smo
 >
 > `--smoke` runs only **3 random trials** on **32 prompts** (20 L-BFGS steps) to verify hardware speed and export integrity. To drive refusal rates down to ~0–5% with minimal KL divergence, run a full optimization (`n_trials = 60..100`, `400` good/bad prompts, `5 × 20` L-BFGS steps).
 
-After Heretic-MLX has finished processing a model, you are given an interactive menu to **chat** live with any Pareto-optimal trial, **run additional trials**, **save** the model in your chosen precision (`auto`, `preserve`, `affine5`, `affine6`, `affine8`, `mxfp8`, `bf16`, `adapter`), or **upload it to Hugging Face** with an auto-generated Model Card — with **zero model reload** when switching trials after saving.
+After Heretic-MLX has finished processing a model, you are given an interactive menu to **chat** live with any Pareto-optimal trial, **run additional trials**, **save** the model in your chosen precision (`auto`, `preserve`, `mivfp4`, `mivfp4e`, `affine5`, `affine6`, `affine8`, `mxfp8`, `bf16`, `adapter`, `adapter_unrotated`), or **upload it to Hugging Face** with an auto-generated Model Card — with **zero model reload** when switching trials after saving.
 
 Optional extras:
 
@@ -166,7 +187,7 @@ Heretic-MLX ships with both Heretic 2.2 modifiers, implemented natively in MLX:
 * **Arbitrary-Rank Ablation (ARA)**[^2]: The default modifier (`--modifier ara`), implemented in [`ara.py`](src/heretic_mlx/ara.py) using compiled MLX GPU autodiff (`mx.compile(mx.value_and_grad(...))`) + native Metal Strong-Wolfe `L-BFGS` + exact low-rank Gram per-row magnitude preservation (`row_scale` applied identically during solving, trial evaluation, and weight merging).
 * **Magnitude-Preserving Orthogonal Ablation (MPOA / abliteration)**[^3][^4][^5]: Classic directional ablation (`--modifier abliteration`) with projected orthogonalization, full row normalization + low-rank SVD, and activation winsorization, implemented in [`abliteration.py`](src/heretic_mlx/abliteration.py).
 
-During search, [`quant.py`](src/heretic_mlx/quant.py) wraps target projections in a zero-copy `LoRABypassLinear` that leaves base MXFP4/oQ weights untouched in unified memory and temporarily dequantizes only a single projection matrix to FP32 during solving.
+During search, [`quant.py`](src/heretic_mlx/quant.py) and [`miv.py`](src/heretic_mlx/miv.py) wrap target projections in a zero-copy `LoRABypassLinear` (over packed `MivLinear`, `QuantizedLinear`, or `Linear` bases) that leaves base MIVFP4/MXFP4/oQ weights untouched in unified memory and temporarily dequantizes only a single projection matrix to FP32 during solving.
 
 [^2]: *Weidmann 2026* ([`p-e-w/heretic#211`](https://github.com/p-e-w/heretic/pull/211))
 [^3]: *[Arditi et al. 2024](https://arxiv.org/abs/2406.11717)*
@@ -184,7 +205,7 @@ Automatic reproduction skips the multi-hour Optuna search and reconstructs the m
 uv run heretic-mlx --reproduce path/to/reproduce/reproduce.json -o ./reproduced-model
 ```
 
-After export, Heretic-MLX verifies the SHA256 hashes of every exported `.safetensors` shard and `config.json` against the manifest (verified 4/4 byte-for-byte SHA256 match on M5 Ultra with `Qwen3.8-27B MXFP4`).
+After export, Heretic-MLX verifies the SHA256 hashes of every exported `.safetensors` shard, `.miv` artifact, `model_pack.json`, rotation basis, and `config.json` against the manifest (verified 4/4 byte-for-byte SHA256 match on M5 Ultra with both `Qwen3.8-27B MXFP4` and `Qwen3.8-27B-MIVFP4e`).
 
 
 ## Tracking Upstream `p-e-w/heretic`

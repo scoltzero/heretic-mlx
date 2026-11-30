@@ -22,7 +22,7 @@ class ModifierKind(str, Enum):
 class ExportModifiedMode(str, Enum):
     """How modified projection layers are written when exporting quantized models."""
 
-    AUTO = "auto"  # MXFP4 -> affine6; oQ/affine -> preserve; BF16 -> bf16
+    AUTO = "auto"  # MXFP4 -> affine6; oQ/affine/MIV -> preserve; BF16 -> bf16
     MIVFP4 = "mivfp4"
     MIVFP4E = "mivfp4e"
     AFFINE5 = "affine5"  # Upgrade modified layers to 5-bit affine (group_size=64, ~+0.7 GB on 27B)
@@ -31,10 +31,12 @@ class ExportModifiedMode(str, Enum):
     MXFP8 = "mxfp8"  # Upgrade modified layers to 8-bit mxfp8 (group_size=32)
     BF16 = "bf16"  # Store modified layers uncompressed in bfloat16
     PRESERVE = "preserve"  # Re-quantize modified layers back to their original format (+0 GB)
-    ADAPTER = "adapter"  # Export mlx-lm compatible LoRA adapter only (~100-250 MB, 0 base rewrite)
+    ADAPTER = "adapter"  # Export mlx-lm / m5rt compatible LoRA adapter only (~100-250 MB, 0 base rewrite)
+    ADAPTER_UNROTATED = "adapter_unrotated"  # Inverse-rotate MIV LoRA adapter back to standard unrotated base
 
 
 MIV_EXPORT_MODES = (ExportModifiedMode.MIVFP4, ExportModifiedMode.MIVFP4E)
+ADAPTER_EXPORT_MODES = (ExportModifiedMode.ADAPTER, ExportModifiedMode.ADAPTER_UNROTATED)
 
 
 @dataclass
@@ -161,6 +163,8 @@ class HereticMLXConfig(BaseModel):
     preserve_extra_weights: bool = True  # Keep vision_tower.*, language_model.mtp.*, etc.
     preserve_vision_weights: bool | None = None  # Backward-compatible alias
     verify_export: bool = False  # Reload exported checkpoint & measure quantization KL drift
+    low_memory: bool | None = None  # Keep .miv planes packed (~4.5 bpw) instead of BF16 expansion
+    dflash2_dir: str | None = None  # Optional companion DFlash2 draft model to co-rotate on MIV encode
 
     modified_model_type: str = "decensored"
     upload_tags: list[str] = Field(

@@ -250,6 +250,7 @@ def _get_compiled_ara_val_and_grad(
     bad_n: int,
     preserve_row_magnitudes: bool,
     has_bias: bool,
+    has_col_scale: bool,
     k_good: int,
     k_bad: int,
 ) -> Callable[..., tuple[mx.array, mx.array]]:
@@ -258,9 +259,10 @@ def _get_compiled_ara_val_and_grad(
 
     def loss_fn(
         x: mx.array,
-        W_base: mx.array,
+        W_norm_base: mx.array,
         W_row_norms_sq: mx.array,
         W_row_norms: mx.array,
+        inv_col_scale: mx.array,
         good_input: mx.array,
         good_output: mx.array,
         bad_input: mx.array,
@@ -279,11 +281,12 @@ def _get_compiled_ara_val_and_grad(
         new_bad = bad_product + (bad_input @ A.T) @ B.T
 
         if preserve_row_magnitudes:
-            # Exact low-rank row-norm identity:
-            # ||W + B A||_row^2 = ||W||_row^2 + 2 sum((W A^T) * B, 1) + sum((B (A A^T)) * B, 1)
-            # Avoids materializing 3x dense (out_features, in_features) float32 buffers per step.
-            WA_T = W_base @ A.T
-            AA_T = A @ A.T
+            # Exact low-rank row-norm identity (with optional AWQ column un-smoothing):
+            # ||(W + B A) D^-1||_row^2 = ||W D^-1||_row^2 + 2 sum(((W D^-1)(A D^-1)^T) * B, 1)
+            #                            + sum((B ((A D^-1)(A D^-1)^T)) * B, 1)
+            A_norm = A * inv_col_scale if has_col_scale else A
+            WA_T = W_norm_base @ A_norm.T
+            AA_T = A_norm @ A_norm.T
             eff_sq = (
                 W_row_norms_sq
                 + 2.0 * mx.sum(B * WA_T, axis=1)
@@ -324,6 +327,7 @@ def solve_ara_module(
     rank: int,
     parameters: ARAParameters,
     *,
+    col_scale: mx.array | None = None,
     preserve_row_magnitudes: bool = True,
     n_optimization_steps: int = 5,
     learning_rate: float = 1.0,
@@ -333,7 +337,14 @@ def solve_ara_module(
 ) -> tuple[mx.array, mx.array, mx.array | None, float]:
     """Optimize low-rank adapter (A, B) natively on MLX Metal GPU using Strong-Wolfe L-BFGS."""
     out_features, in_features = int(W_base.shape[0]), int(W_base.shape[1])
-    W_row_norms_sq = mx.sum(W_base * W_base, axis=1)
+    has_col_scale = col_scale is not None
+    inv_col_scale = (
+        (1.0 / mx.maximum(col_scale.astype(mx.float32), 1e-6))[None, :]
+        if col_scale is not None
+        else mx.ones((1, 1), dtype=mx.float32)
+    )
+    W_norm_base = W_base * inv_col_scale if has_col_scale else W_base
+    W_row_norms_sq = mx.sum(W_norm_base * W_norm_base, axis=1)
     W_row_norms = mx.sqrt(W_row_norms_sq)
 
     # Precompute base products & output squared norms in float32 once per module
@@ -362,8 +373,10 @@ def solve_ara_module(
         ]
     )
     mx.eval(
+        W_norm_base,
         W_row_norms_sq,
         W_row_norms,
+        inv_col_scale,
         good_product,
         bad_product,
         good_out_sq,
@@ -386,14 +399,16 @@ def solve_ara_module(
         bad_n,
         preserve_row_magnitudes,
         has_bias,
+        has_col_scale,
         k_good,
         k_bad,
     )
 
     static_args = (
-        W_base,
+        W_norm_base,
         W_row_norms_sq,
         W_row_norms,
+        inv_col_scale,
         good_input,
         good_output,
         bad_input,
@@ -546,14 +561,8 @@ def solve_ara_module(
     B_opt = x[a_size:].reshape(out_features, rank)
     row_scale: mx.array | None = None
     if preserve_row_magnitudes:
-        WA_T_opt = W_base @ A_opt.T
-        AA_T_opt = A_opt @ A_opt.T
-        eff_sq_opt = (
-            W_row_norms_sq
-            + 2.0 * mx.sum(B_opt * WA_T_opt, axis=1)
-            + mx.sum(B_opt * (B_opt @ AA_T_opt), axis=1)
-        )
-        eff_row_norms = mx.sqrt(mx.maximum(eff_sq_opt, 1e-12))
+        A_opt_norm = A_opt * inv_col_scale if has_col_scale else A_opt
+        eff_row_norms = mx.linalg.norm(W_norm_base + B_opt @ A_opt_norm, axis=1)
         row_scale = W_row_norms / mx.maximum(eff_row_norms, 1e-12)
         mx.eval(A_opt, B_opt, row_scale)
     else:
@@ -670,6 +679,11 @@ class ARAModifier:
                 ref.module_index
             ]
 
+            col_scale = (
+                self.model.miv.awq_column_scale(ref.weight_path, mod.in_features)
+                if self.model.miv is not None
+                else None
+            )
             A_opt, B_opt, row_scale, final_loss = solve_ara_module(
                 W_base=W_base,
                 bias=bias,
@@ -679,6 +693,7 @@ class ARAModifier:
                 bad_output=bad_output,
                 rank=self.settings.lora_rank,
                 parameters=parameters,
+                col_scale=col_scale,
                 preserve_row_magnitudes=self.settings.preserve_row_magnitudes,
                 n_optimization_steps=self.settings.n_optimization_steps,
                 learning_rate=self.settings.learning_rate,

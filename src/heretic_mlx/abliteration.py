@@ -210,7 +210,19 @@ class AbliterationModifier:
 
                     W = dequantize_linear(mod)  # float32 (out, in)
                     W_org = W
-                    W_row_norms = mx.linalg.norm(W, axis=1, keepdims=True)
+                    col_scale = (
+                        self.model.miv.awq_column_scale(ref.weight_path, mod.in_features)
+                        if self.model.miv is not None
+                        else None
+                    )
+                    inv_c = (
+                        (1.0 / mx.maximum(col_scale.astype(mx.float32), 1e-6))[None, :]
+                        if col_scale is not None
+                        else None
+                    )
+                    W_row_norms = mx.linalg.norm(
+                        W * inv_c if inv_c is not None else W, axis=1, keepdims=True
+                    )
 
                     if self.settings.row_normalization != "none":
                         W = W / mx.maximum(W_row_norms, 1e-12)
@@ -222,9 +234,12 @@ class AbliterationModifier:
                         lora_B = W_row_norms * lora_B
                     elif self.settings.row_normalization == "full":
                         W_new = W + (lora_B @ lora_A)
-                        W_new = W_new / mx.maximum(
-                            mx.linalg.norm(W_new, axis=1, keepdims=True), 1e-12
+                        new_norms = mx.linalg.norm(
+                            W_new * inv_c if inv_c is not None else W_new,
+                            axis=1,
+                            keepdims=True,
                         )
+                        W_new = W_new / mx.maximum(new_norms, 1e-12)
                         W_new = W_new * W_row_norms
                         W_delta = W_new - W_org
                         mx.eval(W_delta)

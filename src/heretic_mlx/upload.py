@@ -9,9 +9,17 @@ from typing import Any
 from huggingface_hub import HfApi, ModelCard, ModelCardData
 from rich.console import Console
 
-from .config import HereticMLXConfig
+from .config import MIV_EXPORT_MODES, HereticMLXConfig
+from .miv import find_artifact
 
 console = Console()
+
+
+def _display_name(model_spec: str) -> str:
+    p = Path(model_spec)
+    if p.suffix.lower() in (".miv", ".omlxm5") and p.parent.name:
+        return p.parent.name
+    return p.name or "model"
 
 
 def build_model_card(
@@ -20,19 +28,24 @@ def build_model_card(
     modifier_name: str,
     scores: list[dict[str, Any]],
     parameters: dict[str, Any],
+    export_dir: Path | None = None,
 ) -> ModelCard:
     base_model = config.model
-    tags = list(dict.fromkeys([*config.upload_tags, "heretic", "mlx"]))
+    art = find_artifact(export_dir) if export_dir is not None else None
+    is_miv = art is not None or config.export_modified_mode in MIV_EXPORT_MODES
+    extra_tags = ["ninfer-metal", "miv"] if is_miv else ["mlx"]
+    tags = list(dict.fromkeys([*config.upload_tags, "heretic", *extra_tags]))
     card_data = ModelCardData(
         base_model=base_model if "/" in base_model and not Path(base_model).exists() else None,
         tags=tags,
     )
 
+    runtime_label = "ninfer-metal MIV" if is_miv else "MLX"
     lines: list[str] = [
-        f"# {Path(base_model).name} ({config.modified_model_type}, MLX)",
+        f"# {_display_name(base_model)} ({config.modified_model_type}, {runtime_label})",
         "",
         (
-            f"This model is a **{config.modified_model_type}** MLX variant of `{base_model}`, "
+            f"This model is a **{config.modified_model_type}** {runtime_label} variant of `{base_model}`, "
             f"created with **heretic-mlx** using **{modifier_name}** "
             f"(export mode: `{config.export_modified_mode.value}`)."
         ),
@@ -79,6 +92,7 @@ def upload_export_to_hf(
         modifier_name=modifier_name,
         scores=scores,
         parameters=parameters,
+        export_dir=export_dir,
     )
     card.save(export_dir / "README.md")
 

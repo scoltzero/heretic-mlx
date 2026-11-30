@@ -43,6 +43,38 @@ from .upload import upload_export_to_hf
 console = Console()
 
 
+def _model_display_name(model_spec: str) -> str:
+    p = Path(model_spec)
+    if p.suffix.lower() in (".miv", ".omlxm5") and p.parent.name:
+        return p.parent.name
+    return p.name or "model"
+
+
+def _select_export_mode(model: MLXModel, default_mode: ExportModifiedMode) -> ExportModifiedMode | None:
+    available_modes = model.export_modes()
+    return questionary.select(
+        "Export precision for modified layers:",
+        choices=[
+            questionary.Choice(label, mode)
+            for mode, label in (
+                (ExportModifiedMode.AUTO, "auto (MXFP4 -> affine6, oQ and MIV packs -> preserve)"),
+                (ExportModifiedMode.PRESERVE, "preserve (re-pack to original format)"),
+                (ExportModifiedMode.MIVFP4, "mivfp4 (ninfer-metal model pack)"),
+                (ExportModifiedMode.MIVFP4E, "mivfp4e (ninfer-metal model pack)"),
+                (ExportModifiedMode.AFFINE5, "affine5 (5-bit affine, g=64, compact)"),
+                (ExportModifiedMode.AFFINE6, "affine6 (6-bit affine, g=64, balanced)"),
+                (ExportModifiedMode.AFFINE8, "affine8 (8-bit affine, g=64, high precision)"),
+                (ExportModifiedMode.MXFP8, "mxfp8 (8-bit mxfp8, g=32)"),
+                (ExportModifiedMode.BF16, "bf16 (uncompressed modified layers)"),
+                (ExportModifiedMode.ADAPTER, "adapter (LoRA adapter only, ~100-250 MB, 0 base rewrite)"),
+                (ExportModifiedMode.ADAPTER_UNROTATED, "adapter_unrotated (inverse-rotated LoRA for unrotated base)"),
+            )
+            if mode in available_modes
+        ],
+        default=(default_mode if default_mode in available_modes else ExportModifiedMode.AUTO),
+    ).ask()
+
+
 def _format_duration(seconds: float) -> str:
     s = int(seconds)
     h, rem = divmod(s, 3600)
@@ -100,6 +132,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-kl-prompts", type=str, default=None, help="Override KL eval dataset/file")
     p.add_argument("--zh-refusals", action="store_true", help="Include Chinese refusal markers")
     p.add_argument("--trust-remote-code", action="store_true", help="Allow custom model_file / remote tokenizer code")
+    p.add_argument("--low-memory", action="store_true", help="Keep .miv weights packed (~4.5 bpw) in MLX instead of expanding to BF16")
+    p.add_argument("--dflash2-dir", type=str, default=None, help="Companion DFlash2 draft model directory to co-rotate when encoding MIVFP4/MIVFP4E")
     p.add_argument("--no-preserve-extra-weights", "--no-preserve-vision", dest="no_preserve_extra_weights", action="store_true", help="Do not copy untouched vision_tower / mtp tensors from source checkpoint")
     p.add_argument("--checkpoint-dir", type=str, default=None, help="Directory for Optuna journal checkpoints")
     p.add_argument("--auto-select", action="store_true", help="Non-interactively pick best Pareto trial and export")
@@ -246,7 +280,7 @@ def evaluate_existing_model(
     scores = evaluator.get_scores()
     records = evaluator.get_paired_records(scores)
 
-    table = Table(title=f"Evaluation: {Path(target_model_spec).name}")
+    table = Table(title=f"Evaluation: {_model_display_name(target_model_spec)}")
     table.add_column("Metric")
     table.add_column("Baseline", justify="right")
     table.add_column("Target Model", justify="right")
@@ -285,10 +319,12 @@ def reproduce_from_manifest(
     modifier.init()
     _apply_raw_params(cfg, modifier, manifest["parameters"])
 
-    out_dir = output_override or cfg.output or f"{Path(cfg.model).name}-reproduced-mlx"
+    out_dir = output_override or cfg.output or f"{_model_display_name(cfg.model)}-reproduced-mlx"
     export_path = model.export(out_dir, cfg.export_modified_mode)
-    console.print("\nVerifying exported file hashes against manifest:")
-    verify_exported_hashes(export_path, manifest)
+    orig_mode = manifest.get("export_modified_mode")
+    if export_mode_override is None or export_mode_override.value == orig_mode:
+        console.print("\nVerifying exported file hashes against manifest:")
+        verify_exported_hashes(export_path, manifest)
     return export_path
 
 
@@ -433,7 +469,7 @@ def run_heretic_mlx(config: HereticMLXConfig) -> Path | None:
             console.print(f"\nAuto-selected [bold]{_format_trial_label(chosen)}[/]")
             raw_params = chosen.user_attrs["parameters"]
             _apply_raw_params(config, modifier, raw_params)
-            out_dir = config.output or f"{Path(config.model).name or 'model'}-heretic-mlx"
+            out_dir = config.output or f"{_model_display_name(config.model)}-heretic-mlx"
             last_export = model.export(out_dir, config.export_modified_mode)
             if config.verify_export:
                 _maybe_verify_export(model, evaluator, last_export, config.export_modified_mode)
@@ -493,28 +529,11 @@ def run_heretic_mlx(config: HereticMLXConfig) -> Path | None:
                 _run_interactive_chat(model, config.system_prompt)
 
             elif action == "save":
-                default_out = config.output or f"{Path(config.model).name or 'model'}-heretic-mlx"
+                default_out = config.output or f"{_model_display_name(config.model)}-heretic-mlx"
                 out_dir = questionary.text("Output folder path:", default=default_out).ask()
                 if not out_dir:
                     continue
-                available_modes = model.export_modes()
-                mode_choice = questionary.select(
-                    "Export precision for modified layers:",
-                    choices=[questionary.Choice(label, mode) for mode, label in (
-                        (ExportModifiedMode.AUTO, "auto (MXFP4 -> affine6, oQ and MIV packs -> preserve)"),
-                        (ExportModifiedMode.PRESERVE, "preserve (re-pack to original format)"),
-                        (ExportModifiedMode.MIVFP4, "mivfp4 (ninfer-metal model pack)"),
-                        (ExportModifiedMode.MIVFP4E, "mivfp4e (ninfer-metal model pack)"),
-                        (ExportModifiedMode.AFFINE5, "affine5 (5-bit affine, g=64, compact)"),
-                        (ExportModifiedMode.AFFINE6, "affine6 (6-bit affine, g=64, balanced)"),
-                        (ExportModifiedMode.AFFINE8, "affine8 (8-bit affine, g=64, high precision)"),
-                        (ExportModifiedMode.MXFP8, "mxfp8 (8-bit mxfp8, g=32)"),
-                        (ExportModifiedMode.BF16, "bf16 (uncompressed modified layers)"),
-                        (ExportModifiedMode.ADAPTER, "adapter (mlx-lm LoRA adapter only, ~100-250 MB)"),
-                    ) if mode in available_modes],
-                    default=(config.export_modified_mode if config.export_modified_mode in available_modes
-                             else ExportModifiedMode.AUTO),
-                ).ask()
+                mode_choice = _select_export_mode(model, config.export_modified_mode)
                 if mode_choice is None:
                     continue
                 last_export = model.export(out_dir, mode_choice, keep_lora_active=True)
@@ -537,16 +556,20 @@ def run_heretic_mlx(config: HereticMLXConfig) -> Path | None:
                 if not token:
                     continue
                 user = huggingface_hub.whoami(token)
-                default_repo = f"{user['name']}/{Path(config.model).name}-heretic-mlx"
+                default_repo = f"{user['name']}/{_model_display_name(config.model)}-heretic-mlx"
                 repo_id = questionary.text("Hugging Face repo ID:", default=default_repo).ask()
                 if not repo_id:
                     continue
+                mode_choice = _select_export_mode(model, config.export_modified_mode)
+                if mode_choice is None:
+                    continue
                 private = questionary.confirm("Private repository?", default=False).ask()
+                upload_cfg = config.model_copy(update={"export_modified_mode": mode_choice})
                 with tempfile.TemporaryDirectory(prefix="heretic_mlx_upload_") as tmp_dir:
-                    exp_path = model.export(tmp_dir, config.export_modified_mode, keep_lora_active=True)
+                    exp_path = model.export(tmp_dir, mode_choice, keep_lora_active=True)
                     save_reproduction_manifest(
                         exp_path,
-                        config=config,
+                        config=upload_cfg,
                         modifier_name=modifier.name,
                         parameters=raw_params,
                         scores=scores_rec,
@@ -558,7 +581,7 @@ def run_heretic_mlx(config: HereticMLXConfig) -> Path | None:
                         repo_id=repo_id,
                         token=token,
                         private=bool(private),
-                        config=config,
+                        config=upload_cfg,
                         modifier_name=modifier.name,
                         scores=scores_rec,
                         parameters=raw_params,
@@ -624,6 +647,10 @@ def main() -> None:
         config.eval.include_zh_markers = True
     if args.trust_remote_code:
         config.trust_remote_code = True
+    if args.low_memory:
+        config.low_memory = True
+    if args.dflash2_dir:
+        config.dflash2_dir = args.dflash2_dir
     if args.no_preserve_extra_weights:
         config.preserve_extra_weights = False
     if args.checkpoint_dir:

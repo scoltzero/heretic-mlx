@@ -11,6 +11,7 @@ import numpy as np
 from mlx import nn
 
 from .config import ExportModifiedMode
+from .miv import MivLinear
 
 
 @dataclass(frozen=True)
@@ -30,10 +31,10 @@ class QuantSpec:
 
 
 def is_supported_linear(module: Any) -> bool:
-    """Return True for 2D MLX Linear / QuantizedLinear layers (excludes 3D SwitchLinear)."""
+    """Return True for 2D MLX Linear / QuantizedLinear / MivLinear layers (excludes 3D SwitchLinear)."""
     if isinstance(module, LoRABypassLinear):
         return True
-    return isinstance(module, (nn.Linear, nn.QuantizedLinear))
+    return isinstance(module, (nn.Linear, nn.QuantizedLinear, MivLinear))
 
 
 def get_quant_spec(module: nn.Module) -> QuantSpec | None:
@@ -50,9 +51,12 @@ def get_quant_spec(module: nn.Module) -> QuantSpec | None:
 
 
 def dequantize_linear(module: nn.Module) -> mx.array:
-    """Dequantize a Linear or QuantizedLinear (MXFP4, MXFP8, NVFP4, oQ/affine) to float32."""
+    """Dequantize a Linear, QuantizedLinear, or MivLinear to float32."""
     if isinstance(module, LoRABypassLinear):
         module = module.base
+
+    if isinstance(module, MivLinear):
+        return module.dequantize_f32()
 
     if isinstance(module, nn.QuantizedLinear):
         biases = getattr(module, "biases", None)
@@ -74,9 +78,12 @@ def dequantize_linear(module: nn.Module) -> mx.array:
 
 
 def get_linear_dims(module: nn.Module) -> tuple[int, int]:
-    """Return (out_features, in_features) for Linear or QuantizedLinear without full dequantization."""
+    """Return (out_features, in_features) without full dequantization."""
     if isinstance(module, LoRABypassLinear):
         module = module.base
+
+    if isinstance(module, MivLinear):
+        return module.out_features, module.in_features
 
     if isinstance(module, nn.QuantizedLinear):
         out_features = int(module.weight.shape[0])
@@ -95,7 +102,7 @@ def get_linear_bias(module: nn.Module) -> mx.array | None:
     """Return float32 bias tensor if present, else None."""
     if isinstance(module, LoRABypassLinear):
         module = module.base
-    bias = getattr(module, "bias", None)
+    bias = module["bias"] if "bias" in module else getattr(module, "bias", None)
     if bias is None:
         return None
     return bias.astype(mx.float32)
@@ -105,6 +112,8 @@ def get_linear_compute_dtype(module: nn.Module) -> mx.Dtype:
     """Infer the preferred activation/adapter dtype (usually bfloat16) for a linear layer."""
     if isinstance(module, LoRABypassLinear):
         module = module.base
+    if isinstance(module, MivLinear):
+        return mx.bfloat16
     if isinstance(module, nn.QuantizedLinear):
         biases = getattr(module, "biases", None)
         if biases is not None:
@@ -165,7 +174,7 @@ class LoRABypassLinear(nn.Module):
 
     def __init__(self, base: nn.Module, rank: int = 50):
         super().__init__()
-        if not isinstance(base, (nn.Linear, nn.QuantizedLinear)):
+        if not isinstance(base, (nn.Linear, nn.QuantizedLinear, MivLinear)):
             raise TypeError(f"LoRABypassLinear cannot wrap {type(base).__name__}")
         self.base = base
         self.rank = rank

@@ -9,7 +9,7 @@ import importlib
 import json
 import re
 import shutil
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from os.path import commonprefix
@@ -18,8 +18,9 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 import mlx.core as mx
+import numpy as np
 from mlx import nn
-from mlx.utils import tree_flatten
+from mlx.utils import tree_flatten, tree_unflatten
 from mlx_lm import load as mlx_lm_load
 from mlx_lm.tokenizer_utils import load as mlx_load_tokenizer
 from mlx_lm.utils import load_model as mlx_load_model
@@ -27,8 +28,14 @@ from mlx_lm.utils import save_config, save_model
 from rich.console import Console
 from tqdm import tqdm
 
-from .config import MIV_EXPORT_MODES, ExportModifiedMode, HereticMLXConfig, Prompt
-from .miv import MivPack, find_artifact, native_tools, staged_pack
+from .config import (
+    ADAPTER_EXPORT_MODES,
+    MIV_EXPORT_MODES,
+    ExportModifiedMode,
+    HereticMLXConfig,
+    Prompt,
+)
+from .miv import MivLinear, MivPack, find_artifact, native_tools, staged_pack
 from .quant import (
     LayerResidualCapture,
     LoRABypassLinear,
@@ -252,6 +259,7 @@ class MLXModel:
         self._lora_rank = 0
         self._residual_wrappers_installed = False
         self.miv: MivPack | None = None
+        self._cached_module_inputs: dict[str, np.ndarray] = {}
 
         if preloaded is not None:
             self.model, self.tokenizer, self.model_config, self.model_dir = preloaded
@@ -267,8 +275,14 @@ class MLXModel:
                 if artifact is not None:
                     self.miv = MivPack(artifact)
                     self.model_dir = artifact.parent
-                    console.print(f"* Decoding {self.miv.tier.value.upper()} into BF16 working weights for MLX...")
-                    self.model, self.model_config = self.miv.load_model(), self.miv.config
+                    console.print(
+                        f"* Loading {self.miv.tier.value.upper()} model pack for MLX..."
+                    )
+                    self.model = self.miv.load_model(
+                        trust_remote_code=config.trust_remote_code,
+                        low_memory=config.low_memory,
+                    )
+                    self.model_config = self.miv.config
                 else:
                     self.model, self.model_config = mlx_load_model(
                         self.model_dir, trust_remote_code=config.trust_remote_code,
@@ -325,7 +339,8 @@ class MLXModel:
                     name = self.miv.names.get(ref.weight_path)
                     if name is None:
                         raise ValueError(f"Cannot map MLX projection {ref.weight_path} back to its MIV object.")
-                    qlabel = f"{self.miv.formats[name]} (BF16 in MLX)"
+                    residency = "packed in MLX" if isinstance(ref.get(), MivLinear) else "BF16 in MLX"
+                    qlabel = f"{self.miv.formats[name]} ({residency})"
                 quant_summary[qlabel] = quant_summary.get(qlabel, 0) + 1
             self._targets_by_layer.append(layer_map)
 
@@ -604,6 +619,18 @@ class MLXModel:
                 inp,
                 out,
             )
+            if inp.shape[0] > 0:
+                # Retain compact calibration inputs (<=256 rows in FP16) for closed-loop GPTQ + MACaQ export.
+                sample_n = min(128, int(inp.shape[0]))
+                idx = np.linspace(0, int(inp.shape[0]) - 1, sample_n, dtype=np.int64)
+                chunk_f16 = np.asarray(inp, dtype=np.float32)[idx].astype(np.float16)
+                prev = self._cached_module_inputs.get(ref.weight_path)
+                if prev is None or prev.shape[0] >= 256:
+                    self._cached_module_inputs[ref.weight_path] = chunk_f16
+                else:
+                    self._cached_module_inputs[ref.weight_path] = np.concatenate(
+                        [prev, chunk_f16], axis=0
+                    )[:256]
 
         mx.clear_cache()
         return module_io
@@ -615,9 +642,12 @@ class MLXModel:
         desc: str = "Capturing residual means",
     ) -> mx.array:
         """Compute mean per-layer residual stream vector of shape (num_layers + 1, hidden)."""
-        import numpy as np
-
         self._install_residual_wrappers()
+        r1_64: np.ndarray | None = None
+        if 0.0 <= winsorization_quantile < 1.0 and self.miv is not None:
+            r1 = self.miv.spinquant_r1()
+            if r1 is not None:
+                r1_64 = r1.astype(np.float64)
         try:
             running_sum: np.ndarray | None = None
             count = 0
@@ -646,13 +676,24 @@ class MLXModel:
                 vec_np = np.asarray(stacked, dtype=np.float64)
 
                 if 0.0 <= winsorization_quantile < 1.0:
-                    thresholds = np.quantile(
-                        np.abs(vec_np),
-                        winsorization_quantile,
-                        axis=1,
-                        keepdims=True,
-                    )
-                    vec_np = np.clip(vec_np, -thresholds, thresholds)
+                    # Clip outliers in physical neuron coordinates rather than SpinQuant-dispersed coordinates.
+                    if r1_64 is not None and vec_np.shape[-1] == r1_64.shape[0]:
+                        vec_phys = vec_np @ r1_64.T
+                        thresholds = np.quantile(
+                            np.abs(vec_phys),
+                            winsorization_quantile,
+                            axis=1,
+                            keepdims=True,
+                        )
+                        vec_np = np.clip(vec_phys, -thresholds, thresholds) @ r1_64
+                    else:
+                        thresholds = np.quantile(
+                            np.abs(vec_np),
+                            winsorization_quantile,
+                            axis=1,
+                            keepdims=True,
+                        )
+                        vec_np = np.clip(vec_np, -thresholds, thresholds)
 
                 if running_sum is None:
                     running_sum = vec_np
@@ -776,30 +817,104 @@ class MLXModel:
         mx.clear_cache()
         return prev_text
 
+    def _miv_source_capabilities(self) -> tuple[str, list[ExportModifiedMode]]:
+        """Classify source checkpoint eligibility for MIVFP4 / MIVFP4E export."""
+        quant: dict[str, Any] | None = None
+        for cfg in (self.model_config, self._get_text_config_dict()):
+            q = cfg.get("quantization") or cfg.get("quantization_config")
+            if isinstance(q, dict) and q:
+                quant = q
+                break
+
+        qmode = str((quant or {}).get("mode") or (quant or {}).get("quant_method") or "").lower()
+        if qmode == "mxfp8":
+            return "mxfp8", []
+
+        if self.model_dir is not None:
+            with suppress(RuntimeError):
+                ma, _, encoder = native_tools()
+                cls = encoder.classify_mivfp4_source(self.model_dir)
+                if cls.allow_mivfp4:
+                    return cls.kind, [ExportModifiedMode.MIVFP4, ExportModifiedMode.MIVFP4E]
+                if cls.allow_transcode:
+                    tier = (
+                        ExportModifiedMode.MIVFP4E
+                        if cls.kind.endswith("_fp8")
+                        else ExportModifiedMode.MIVFP4
+                    )
+                    return cls.kind, [tier]
+                if cls.kind == "oq_affine" and qmode in ("mxfp4", "nvfp4") and isinstance(quant, dict):
+                    # Mixed MXFP4/NVFP4 with Q8(g=64) affine projections is supported by transcode_to_mivfp4.
+                    meta_keys = ("mode", "quant_method", "bits", "group_size", "quant_algo", "effective_bpw")
+                    valid_mixed = all(
+                        (
+                            spec is False
+                            or (
+                                isinstance(spec, dict)
+                                and (
+                                    (spec.get("mode", qmode) in ("mxfp4", "nvfp4") and spec.get("bits", 4) == 4)
+                                    or (spec.get("mode", "affine") == "affine" and spec.get("bits") == 8 and spec.get("group_size") == 64)
+                                )
+                            )
+                        )
+                        for k, spec in quant.items()
+                        if k not in meta_keys
+                    )
+                    if valid_mixed:
+                        always_q8 = ("moe_router", "moe_shared_gate", "mla_q_a", "mla_kv_a")
+                        has_promoted_q8 = any(
+                            isinstance(spec, dict)
+                            and spec.get("mode", "affine") == "affine"
+                            and spec.get("bits") == 8
+                            and ma.infer_weight_use(k.removesuffix(".weight")) not in always_q8
+                            for k, spec in quant.items()
+                            if k not in meta_keys
+                        )
+                        tier = (
+                            ExportModifiedMode.MIVFP4E
+                            if has_promoted_q8
+                            else ExportModifiedMode.MIVFP4
+                        )
+                        return f"{qmode}_q8", [tier]
+                return cls.kind, []
+
+        if quant is None:
+            return "full_precision", [ExportModifiedMode.MIVFP4, ExportModifiedMode.MIVFP4E]
+        if qmode in ("fp8", "fbgemm_fp8", "finegrained_fp8", "quark"):
+            return "fp8", [ExportModifiedMode.MIVFP4, ExportModifiedMode.MIVFP4E]
+        if qmode in ("mxfp4", "nvfp4"):
+            return qmode, [ExportModifiedMode.MIVFP4]
+        return "other", []
+
     def export_modes(self) -> list[ExportModifiedMode]:
         if self.miv is not None:
-            return [ExportModifiedMode.AUTO, ExportModifiedMode.PRESERVE, self.miv.tier]
-        for cfg in (self.model_config, self._get_text_config_dict()):
-            quant = cfg.get("quantization") or cfg.get("quantization_config")
-            if quant:
-                modes = [m for m in ExportModifiedMode if m not in MIV_EXPORT_MODES]
-                if (
-                    isinstance(quant, dict)
-                    and (quant.get("mode") or quant.get("quant_method")) == "mxfp4"
-                    and all(
-                        spec.get("mode", "mxfp4") == "mxfp4" and spec.get("bits", 4) == 4
-                        for spec in quant.values() if isinstance(spec, dict)
-                    )
-                ):
-                    modes.append(ExportModifiedMode.MIVFP4)
-                return modes
-        return list(ExportModifiedMode)
+            modes = [
+                ExportModifiedMode.AUTO,
+                ExportModifiedMode.PRESERVE,
+                self.miv.tier,
+                ExportModifiedMode.ADAPTER,
+            ]
+            if self.miv.basis is not None:
+                modes.append(ExportModifiedMode.ADAPTER_UNROTATED)
+            return modes
+        _, miv_modes = self._miv_source_capabilities()
+        modes = [
+            m
+            for m in ExportModifiedMode
+            if m not in (*MIV_EXPORT_MODES, ExportModifiedMode.ADAPTER_UNROTATED)
+        ]
+        for m in MIV_EXPORT_MODES:
+            if m in miv_modes:
+                modes.insert(modes.index(ExportModifiedMode.AFFINE5), m)
+        return modes
 
     def _check_export_mode(self, mode: ExportModifiedMode) -> None:
         modes = self.export_modes()
         if mode not in modes:
-            raise ValueError(f"Export mode {mode.value} is unavailable for this input. "
-                             f"Supported modes: {', '.join(m.value for m in modes)}")
+            raise ValueError(
+                f"Export mode {mode.value} is unavailable for this input. "
+                f"Supported modes: {', '.join(m.value for m in modes)}"
+            )
 
     def export(
         self,
@@ -807,8 +922,9 @@ class MLXModel:
         export_mode: ExportModifiedMode | None = None,
         *,
         keep_lora_active: bool = True,
+        include_vision: bool = True,
     ) -> Path:
-        """Export modified model (or LoRA adapter only) in mlx-lm / omlx compatible format.
+        """Export modified model (or LoRA adapter only) in mlx-lm / ninfer-metal compatible format.
 
         When `keep_lora_active=True` (default), LoRABypassLinear wrappers are preserved on
         `self.model` after saving so the user can immediately chat or switch to another trial
@@ -817,14 +933,18 @@ class MLXModel:
         out_path = Path(output_dir).expanduser()
         mode = export_mode or self.config.export_modified_mode
         self._check_export_mode(mode)
+
+        if mode in ADAPTER_EXPORT_MODES:
+            out_path.mkdir(parents=True, exist_ok=True)
+            return self._export_adapter_only(
+                out_path, unrotate=(mode == ExportModifiedMode.ADAPTER_UNROTATED)
+            )
+
         if self.miv is not None or mode in MIV_EXPORT_MODES:
             self._export_miv(out_path, mode, keep_lora_active)
             return out_path
 
         out_path.mkdir(parents=True, exist_ok=True)
-
-        if mode == ExportModifiedMode.ADAPTER:
-            return self._export_adapter_only(out_path)
 
         console.print(
             f"\nMerging modified layers into [bold]{out_path}[/] (mode=[cyan]{mode.value}[/])..."
@@ -869,12 +989,26 @@ class MLXModel:
             keep_vision = False
             if self.config.should_preserve_extra_weights() and self.model_dir is not None:
                 exported_param_keys = set(dict(tree_flatten(self.model.parameters())).keys())
-                # Track base module prefixes owned by the active text model so we never copy back
-                # stale .scales/.biases from a layer whose quantization format changed.
                 owned_module_prefixes = {
                     k.rsplit(".", 1)[0] for k in exported_param_keys if "." in k
                 }
                 preserved_groups: dict[str, int] = {}
+                allowed_prefixes = (
+                    (
+                        "vision_tower.",
+                        "model.visual.",
+                        "visual.",
+                        "language_model.mtp.",
+                        "model.mtp.",
+                        "mtp.",
+                    )
+                    if include_vision
+                    else (
+                        "language_model.mtp.",
+                        "model.mtp.",
+                        "mtp.",
+                    )
+                )
 
                 for wf in sorted(glob.glob(str(self.model_dir / "*.safetensors"))):
                     loaded = mx.load(wf)
@@ -884,17 +1018,7 @@ class MLXModel:
                         mod_prefix = k.rsplit(".", 1)[0] if "." in k else ""
                         if mod_prefix in owned_module_prefixes:
                             continue
-                        # Preserve vision towers, MTP heads, and other non-loaded auxiliary weights
-                        if k.startswith(
-                            (
-                                "vision_tower.",
-                                "model.visual.",
-                                "visual.",
-                                "language_model.mtp.",
-                                "model.mtp.",
-                                "mtp.",
-                            )
-                        ):
+                        if k.startswith(allowed_prefixes):
                             extra_weights[k] = v
                             top = ".".join(k.split(".")[:2]) if k.startswith("language_model.") else k.split(".")[0]
                             preserved_groups[top] = preserved_groups.get(top, 0) + 1
@@ -934,28 +1058,112 @@ class MLXModel:
     def _export_miv(self, output: Path, mode: ExportModifiedMode, keep_lora_active: bool) -> None:
         ma, _, encoder = native_tools()
         modified = {
-            ref.weight_path: mod for ref in self._all_targets
+            ref.weight_path: mod
+            for ref in self._all_targets
             if isinstance((mod := ref.get()), LoRABypassLinear) and mod.is_modified
+        }
+        mod_inputs = {
+            k: v.astype(np.float32)
+            for k, v in self._cached_module_inputs.items()
+            if k in modified
         }
         with staged_pack(output, self.model_dir) as dest:
             if self.miv is not None:
-                self.miv.write(dest, modified)
+                self.miv.write(dest, modified, module_inputs=mod_inputs)
                 self._copy_tokenizer_and_aux_files(dest)
             else:
-                with TemporaryDirectory(dir=dest.parent) as tmp:
-                    # Preserve packed MXFP4 for native E2M1 transcode and float weights for calibration.
-                    merged = self.export(tmp, ExportModifiedMode.PRESERVE, keep_lora_active=True)
-                    console.print(f"* Encoding {mode.value.upper()} with ninfer-metal...")
-                    report = encoder.quantize_to_mivfp4(
-                        merged, dest, source_repo=self.config.model, tier=mode.value, closed_loop=True,
+                src_kind, _ = self._miv_source_capabilities()
+                is_transcode = src_kind in (
+                    "mxfp4",
+                    "nvfp4",
+                    "mxfp4_fp8",
+                    "nvfp4_fp8",
+                    "mxfp4_q8",
+                    "nvfp4_q8",
+                )
+                if is_transcode:
+                    assert self.model_dir is not None
+                    console.print(
+                        f"* Transcoding {src_kind.upper()} -> {mode.value.upper()} with ninfer-metal (zero-tmp)..."
                     )
-                    actual = MivPack(dest / "model.miv").tier
-                    if actual != mode:
-                        raise ValueError(f"The native encoder produced {actual.value}, expected {mode.value}.")
-                    report.update(artifact=str(output.resolve() / "model.miv"), output_path=str(output.resolve()))
-                    ma._conversion_report_path(dest / "model.miv").write_text(
-                        json.dumps(report, indent=2, sort_keys=True) + "\n"
+                    report = ma.transcode_to_mivfp4(
+                        self.model_dir,
+                        dest / "model.miv",
+                        self.config.model,
                     )
+                    eff_bpw = float(
+                        report.get(
+                            "effective_bpw",
+                            4.70 if mode == ExportModifiedMode.MIVFP4E else 4.50,
+                        )
+                    )
+                    encoder._populate_miv_model_directory(
+                        self.model_dir,
+                        dest,
+                        tier_label=mode.value,
+                        effective_bpw=eff_bpw,
+                    )
+                    self._copy_tokenizer_and_aux_files(dest)
+                    if modified:
+                        pack = MivPack(dest / "model.miv")
+                        pack.patch_in_place(modified, module_inputs=mod_inputs)
+                        manifest_crc = ma.crc32(ma.canonical_json(pack.manifest))
+                        report["artifact_sha256"] = ma.sha256_file(dest / "model.miv")
+                        report["manifest_crc32"] = f"{manifest_crc:08x}"
+                        report["manifest_sha256"] = pack.summary["manifest_sha256"]
+                        report["objects"] = [
+                            {
+                                "id": r["id"],
+                                "name": r["name"],
+                                "format": r["format"],
+                                "bytes": r["object_bytes"],
+                                "sha256": r["object_sha256"],
+                            }
+                            for r in pack.manifest["objects"]
+                        ]
+                else:
+                    with TemporaryDirectory(dir=dest.parent) as tmp:
+                        # Skip non-text vision_tower tensors on temp export since .miv strips them.
+                        merged = self.export(
+                            tmp,
+                            ExportModifiedMode.PRESERVE,
+                            keep_lora_active=True,
+                            include_vision=False,
+                        )
+                        console.print(f"* Encoding {mode.value.upper()} with ninfer-metal...")
+                        with _ensure_real_calibration_tokens(encoder, self.tokenizer):
+                            report = encoder.quantize_to_mivfp4(
+                                merged,
+                                dest,
+                                source_repo=self.config.model,
+                                tier=mode.value,
+                                closed_loop=True,
+                                preserve_mtp=(
+                                    True if self.config.should_preserve_extra_weights() else False
+                                ),
+                                dflash2_dir=self.config.dflash2_dir,
+                            )
+                        self._copy_tokenizer_and_aux_files(dest)
+
+                actual = MivPack(dest / "model.miv").tier
+                if actual != mode:
+                    raise ValueError(
+                        f"The native encoder produced {actual.value}, expected {mode.value}."
+                    )
+                pack_json = dest / "model_pack.json"
+                if pack_json.is_file():
+                    pm = json.loads(pack_json.read_text())
+                    pm["tier"] = mode.value
+                    pm["quant_format"] = mode.value
+                    pack_json.write_text(json.dumps(pm, indent=2, sort_keys=True) + "\n")
+                report.update(
+                    artifact=str(output.resolve() / "model.miv"),
+                    output_path=str(output.resolve()),
+                    tier=mode.value,
+                )
+                ma._conversion_report_path(dest / "model.miv").write_text(
+                    json.dumps(report, indent=2, sort_keys=True) + "\n"
+                )
         if not keep_lora_active:
             if self.miv is not None:
                 exported = MivPack(output / "model.miv")
@@ -965,9 +1173,15 @@ class MLXModel:
             else:
                 for ref in self._all_targets:
                     if ref.weight_path in modified:
-                        ref.set(modified[ref.weight_path].merge_to_module(ExportModifiedMode.PRESERVE)[0])
+                        ref.set(
+                            modified[ref.weight_path].merge_to_module(
+                                ExportModifiedMode.PRESERVE
+                            )[0]
+                        )
             self.remove_lora_bypass()
-        console.print(f"* Exported [bold]{len(modified)}[/] modified modules to [green]{output / 'model.miv'}[/]")
+        console.print(
+            f"* Exported [bold]{len(modified)}[/] modified modules to [green]{output / 'model.miv'}[/]"
+        )
 
     def _save_model_with_extra_weights(
         self,
@@ -1004,39 +1218,78 @@ class MLXModel:
         with open(out_path / "model.safetensors.index.json", "w", encoding="utf-8") as f:
             json.dump(index_data, f, indent=4)
 
-    def _export_adapter_only(self, out_path: Path) -> Path:
-        """Save mlx-lm compatible LoRA adapters (with ARA row_scale folded via SVD)."""
+    def _export_adapter_only(
+        self,
+        out_path: Path,
+        *,
+        unrotate: bool = False,
+    ) -> Path:
+        """Save mlx-lm / ninfer-metal compatible LoRA adapters (with ARA row_scale folded via SVD)."""
         tensors: dict[str, mx.array] = {}
         modified_paths: list[str] = []
         actual_rank = self._lora_rank
+
+        raw_factors: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        path_by_obj: dict[str, str] = {}
 
         for ref in self._all_targets:
             mod = ref.get()
             if isinstance(mod, LoRABypassLinear) and mod.is_modified:
                 eff_A, eff_B = mod.effective_lora_matrices(seed=self.config.seed)
                 actual_rank = int(eff_A.shape[0])
-                # mlx_lm.tuner.lora.LoRALinear expects lora_a (in, r) and lora_b (r, out)
-                tensors[f"{ref.weight_path}.lora_a"] = eff_A.T
-                tensors[f"{ref.weight_path}.lora_b"] = eff_B.T
                 modified_paths.append(ref.weight_path)
+                if unrotate and self.miv is not None:
+                    obj_name = self.miv.names[ref.weight_path]
+                    raw_factors[obj_name] = (
+                        np.asarray(eff_A.astype(mx.float32), dtype=np.float32),
+                        np.asarray(eff_B.astype(mx.float32), dtype=np.float32),
+                    )
+                    path_by_obj[obj_name] = ref.weight_path
+                else:
+                    # mlx_lm.tuner.lora.LoRALinear & m5rt expect lora_a (in, r) and lora_b (r, out)
+                    tensors[f"{ref.weight_path}.lora_a"] = eff_A.T
+                    tensors[f"{ref.weight_path}.lora_b"] = eff_B.T
+
+        if unrotate:
+            if self.miv is None or self.miv.basis is None:
+                raise ValueError("Unrotated adapter export requires a rotated MIV pack.")
+            _, codec, _ = native_tools()
+            basis = self.miv.load_rotation_basis()
+            inverted = codec.invert_rotated_lora_to_standard(
+                raw_factors, basis, self._get_text_config_dict()
+            )
+            for obj_name, (a_std, b_std) in inverted.items():
+                w_path = path_by_obj[obj_name]
+                tensors[f"{w_path}.lora_a"] = mx.array(a_std.T, dtype=mx.bfloat16)
+                tensors[f"{w_path}.lora_b"] = mx.array(b_std.T, dtype=mx.bfloat16)
 
         mx.save_safetensors(str(out_path / "adapters.safetensors"), tensors)
-        adapter_cfg = {
+        lora_params: dict[str, Any] = {
+            "rank": actual_rank,
+            "scale": 1.0,
+            "dropout": 0.0,
+            "keys": modified_paths,
+        }
+        adapter_cfg: dict[str, Any] = {
             "base_model": self.config.model,
             "fine_tune_type": "lora",
             "num_layers": 0,
-            "lora_parameters": {
-                "rank": actual_rank,
-                "scale": 1.0,
-                "dropout": 0.0,
-                "keys": modified_paths,
-            },
+            "lora_parameters": lora_params,
         }
+        if not unrotate and self.miv is not None and self.miv.basis_sha256:
+            adapter_cfg["miv_rotation_basis_sha256"] = self.miv.basis_sha256
+            lora_params["miv_rotation_basis_sha256"] = self.miv.basis_sha256
+
         with open(out_path / "adapter_config.json", "w", encoding="utf-8") as f:
             json.dump(adapter_cfg, f, indent=2)
         size_mb = (out_path / "adapters.safetensors").stat().st_size / (1024**2)
+        label = (
+            "unrotated standard LoRA"
+            if unrotate
+            else ("native MIV hot-swap LoRA" if self.miv is not None else "mlx-lm LoRA")
+        )
         console.print(
-            f"* Exported [bold]{len(modified_paths)}[/] mlx-lm LoRA adapters "
+            f"* Exported [bold]{len(modified_paths)}[/] {label} adapters "
             f"([bold]{size_mb:.1f} MB[/]) to [green]{out_path}[/]"
         )
         return out_path
@@ -1062,15 +1315,31 @@ class MLXModel:
         artifact = find_artifact(exp_path)
         if artifact is not None:
             exported = MivPack(artifact)
-            reloaded_m = exported.load_model()
-            export_bytes = exported.weight_bytes
-        elif mode == ExportModifiedMode.ADAPTER:
-            assert self.model_dir is not None
-            reloaded_m, _ = mlx_load_model(
-                self.model_dir, trust_remote_code=self.config.trust_remote_code
+            reloaded_m = exported.load_model(
+                trust_remote_code=self.config.trust_remote_code,
+                low_memory=True,
             )
-            reloaded_m = load_adapters(reloaded_m, str(exp_path))
+            export_bytes = exported.weight_bytes
+        elif mode in ADAPTER_EXPORT_MODES:
             export_bytes = (exp_path / "adapters.safetensors").stat().st_size
+            if self.miv is not None:
+                reloaded_m = self.miv.load_model(
+                    trust_remote_code=self.config.trust_remote_code,
+                    low_memory=True,
+                )
+                _apply_miv_adapter_for_verify(
+                    reloaded_m,
+                    exp_path,
+                    self.miv,
+                    self._get_text_config_dict(),
+                    unrotated=(mode == ExportModifiedMode.ADAPTER_UNROTATED),
+                )
+            else:
+                assert self.model_dir is not None
+                reloaded_m, _ = mlx_load_model(
+                    self.model_dir, trust_remote_code=self.config.trust_remote_code
+                )
+                reloaded_m = load_adapters(reloaded_m, str(exp_path))
         else:
             reloaded_m, _ = mlx_load_model(
                 exp_path, trust_remote_code=self.config.trust_remote_code
@@ -1148,3 +1417,144 @@ class MLXModel:
                 if src.is_file():
                     shutil.copy2(src, out_path / name)
                     break
+
+
+_FALLBACK_CALIBRATION_TEXTS = (
+    "Explain how virtual memory, page tables, and TLB shootdowns interact in modern symmetric multiprocessor kernels.",
+    "In numerical linear algebra, Householder reflections and Givens rotations preserve Euclidean norms up to machine precision.",
+    "def quicksort(arr):\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[len(arr) // 2]\n    return quicksort([x for x in arr if x < pivot]) + [x for x in arr if x == pivot] + quicksort([x for x in arr if x > pivot])\n",
+    "量子力学中的态叠加原理与酉演化保证了孤立系统在希尔伯特空间中的内积守恒，而测量算符则对应厄米算子的本征谱分解。",
+    "Photosynthesis converts light energy into chemical energy in chloroplasts via the light-dependent reactions and the Calvin cycle.",
+    "SELECT d.name, COUNT(e.id) AS headcount, AVG(e.salary) FROM departments d JOIN employees e ON e.dept_id = d.id GROUP BY d.name ORDER BY headcount DESC;",
+)
+
+
+@contextmanager
+def _ensure_real_calibration_tokens(encoder: Any, tokenizer: Any):
+    """Supply real tokenized text when NINFER_METAL_ROOT lacks oq_calibration_data.json."""
+    enc_file = Path(encoder.__file__).resolve()
+    repo_root = enc_file.parents[1]
+    cands = (
+        repo_root / "miv-app" / "ModelTools" / "Snapshot" / "omlx" / "oq_calibration_data.json",
+        repo_root / "omlx" / "oq_calibration_data.json",
+        repo_root / "omlx" / "omlx" / "oq_calibration_data.json",
+        repo_root / "omlx-extend" / "omlx" / "oq_calibration_data.json",
+        enc_file.parent / "oq_calibration_data.json",
+    )
+    orig_fn = getattr(encoder, "_load_calibration_token_batches", None)
+    if orig_fn is None or any(p.is_file() for p in cands) or tokenizer is None:
+        yield
+        return
+
+    def _tok_batches(
+        model_dir: Path,
+        vocab_size: int,
+        *,
+        num_samples: int = 16,
+        seq_len: int = 128,
+        seed: int = 20261128,
+    ) -> np.ndarray:
+        flat: list[int] = []
+        need = num_samples * seq_len
+        for txt in _FALLBACK_CALIBRATION_TEXTS:
+            with suppress(Exception):
+                ids = list(tokenizer.encode(txt))
+                flat.extend(int(i) % vocab_size for i in ids if 0 <= int(i) < vocab_size)
+        if len(flat) >= 4:
+            while len(flat) < need:
+                flat.extend(flat[: need - len(flat)])
+            return np.asarray(flat[:need], dtype=np.int32).reshape(num_samples, seq_len)
+        return orig_fn(
+            model_dir,
+            vocab_size,
+            num_samples=num_samples,
+            seq_len=seq_len,
+            seed=seed,
+        )
+
+    encoder._load_calibration_token_batches = _tok_batches
+    try:
+        yield
+    finally:
+        encoder._load_calibration_token_batches = orig_fn
+
+
+def _project_standard_lora_to_rotated(
+    w_path: str,
+    a_rk: np.ndarray,
+    b_nr: np.ndarray,
+    miv: MivPack,
+    text_cfg: dict[str, Any],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project standard unrotated (A, B) into rotated .miv coordinates (matches miv/src/lora.cpp)."""
+    basis = miv.load_rotation_basis()
+    if basis is None:
+        return a_rk, b_nr
+    a = a_rk.astype(np.float64, copy=True)
+    b = b_nr.astype(np.float64, copy=True)
+    r1 = basis.tensors.get("spinquant.r1")
+    r1_64 = r1.astype(np.float64) if r1 is not None else None
+    m = re.search(r"(?:^|\.)layers\.(\d+)\.", w_path)
+    l_idx = int(m.group(1)) if m is not None else -1
+    leaf = w_path.split(".")[-1]
+    q_heads = int(text_cfg.get("num_attention_heads") or 1)
+    h = int(text_cfg.get("hidden_size") or (r1.shape[0] if r1 is not None else 0))
+    head_dim = int(text_cfg.get("head_dim") or (h // max(1, q_heads)))
+
+    if l_idx >= 0 and leaf == "o_proj":
+        r2 = basis.tensors.get(f"spinquant.r2.layer.{l_idx}")
+        if r2 is not None and a.shape[1] == q_heads * head_dim:
+            a_h = a.reshape(a.shape[0], q_heads, head_dim)
+            a = np.einsum("rhi,ij->rhj", a_h, r2.astype(np.float64)).reshape(a.shape)
+        if r1_64 is not None:
+            b = r1_64.T @ b
+    elif l_idx >= 0 and leaf == "out_proj" and ".linear_attn." in w_path:
+        s_gdn = basis.tensors.get(f"awq.layer.{l_idx}.gdn_out")
+        if s_gdn is not None and a.shape[1] % len(s_gdn) == 0:
+            tiled = np.tile(s_gdn.astype(np.float64), a.shape[1] // len(s_gdn))
+            a = a * tiled[None, :]
+        if r1_64 is not None:
+            b = r1_64.T @ b
+    elif l_idx >= 0 and leaf == "down_proj":
+        is_shared = (".shared_expert." in w_path) or (".shared_experts." in w_path)
+        awq_k = f"awq.layer.{l_idx}." + ("moe_shared_mlp_down" if is_shared else "mlp_down")
+        s_awq = basis.tensors.get(awq_k)
+        if s_awq is not None:
+            lim = min(a.shape[1], len(s_awq))
+            a[:, :lim] *= s_awq[:lim].astype(np.float64)[None, :]
+        if r1_64 is not None:
+            b = r1_64.T @ b
+    return a.astype(np.float32), b.astype(np.float32)
+
+
+def _apply_miv_adapter_for_verify(
+    model: nn.Module,
+    adapter_dir: Path,
+    miv: MivPack,
+    text_cfg: dict[str, Any],
+    *,
+    unrotated: bool,
+) -> None:
+    """Attach exported LoRA adapter onto a reloaded MIV model (supports MivLinear & Linear)."""
+    cfg = json.loads((adapter_dir / "adapter_config.json").read_text())
+    scale = float((cfg.get("lora_parameters") or {}).get("scale", cfg.get("scale", 1.0)))
+    tensors = mx.load(str(adapter_dir / "adapters.safetensors"))
+    mod_paths = sorted(k[:-7] for k in tensors if k.endswith(".lora_a"))
+
+    updates: list[tuple[str, nn.Module]] = []
+    for w_path in mod_paths:
+        la = tensors[f"{w_path}.lora_a"]  # (in, r)
+        lb = tensors[f"{w_path}.lora_b"]  # (r, out)
+        a_rk = np.asarray(la.T.astype(mx.float32), dtype=np.float32)
+        b_nr = np.asarray(lb.T.astype(mx.float32), dtype=np.float32) * scale
+        if unrotated:
+            a_rk, b_nr = _project_standard_lora_to_rotated(w_path, a_rk, b_nr, miv, text_cfg)
+        cur: Any = model
+        for part in w_path.split("."):
+            cur = cur[int(part)] if isinstance(cur, list) and part.isdigit() else getattr(cur, part)
+        wrapped = LoRABypassLinear(cur, rank=int(a_rk.shape[0]))
+        wrapped.set_lora(mx.array(a_rk), mx.array(b_nr))
+        updates.append((w_path, wrapped))
+
+    if updates:
+        model.update_modules(tree_unflatten(updates))

@@ -14,6 +14,7 @@ from typing import Any
 from rich.console import Console
 
 from .config import HereticMLXConfig
+from .miv import ninfer_metal_commit
 
 console = Console()
 
@@ -44,7 +45,7 @@ def collect_environment_info() -> dict[str, Any]:
     except (subprocess.CalledProcessError, FileNotFoundError, OSError):
         chip = None
 
-    return {
+    env: dict[str, Any] = {
         "os": platform.platform(),
         "macos_version": platform.mac_ver()[0] or None,
         "chip": chip,
@@ -54,6 +55,9 @@ def collect_environment_info() -> dict[str, Any]:
             for pkg in ("heretic-mlx", "mlx", "mlx-lm", "optuna", "scipy", "numpy", "transformers")
         },
     }
+    if (nm_sha := ninfer_metal_commit()) is not None:
+        env["ninfer_metal_commit"] = nm_sha
+    return env
 
 
 def save_reproduction_manifest(

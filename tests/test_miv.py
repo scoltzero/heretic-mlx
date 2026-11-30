@@ -10,13 +10,22 @@ import numpy as np
 import pytest
 from mlx import nn
 from mlx_lm.models import qwen3
+from mlx_lm.tuner.utils import load_adapters
 from mlx_lm.utils import load_model, save_config, save_model
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 
+from heretic_mlx.ara import ARAModifier, ARAParameters
 from heretic_mlx.config import ExportModifiedMode, HereticMLXConfig, Prompt
-from heretic_mlx.miv import find_artifact, native_tools
+from heretic_mlx.miv import (
+    MivLinear,
+    MivSwitchLinear,
+    _mlx_compatible_config,
+    _post_sanitize_miv_weights,
+    find_artifact,
+    native_tools,
+)
 from heretic_mlx.model import MLXModel
 from heretic_mlx.reproduce import save_reproduction_manifest
 
@@ -283,3 +292,276 @@ def test_standalone_rotated_head(tools, source: Path, tmp_path: Path):
         json.loads((exported / "config.json").read_text())["tie_word_embeddings"]
         is False
     )
+
+
+@pytest.mark.parametrize("source", [{"intermediate_size": 576}], indirect=True)
+def test_nax_pretile_phys_k_64_tail_and_low_memory(
+    tools, source: Path, tmp_path: Path
+):
+    """oq_nax_lane_g64_v2 packs physical K = align_up(K, 64) even when padded_k = align_up(K, 128)."""
+    ma, _, encoder = tools
+    rowsplit = tmp_path / "rowsplit"
+    encoder.quantize_to_mivfp4(
+        source,
+        rowsplit,
+        tier="mivfp4e",
+        target_bpw=8.5,
+        nax_pretile=False,
+        spinquant_steps=2,
+        calibration_samples=2,
+        calibration_seq_len=8,
+    )
+    pretiled = tmp_path / "pretiled"
+    shutil.copytree(rowsplit, pretiled, ignore=shutil.ignore_patterns("model.miv"))
+    ma.pretile_artifact(rowsplit / "model.miv", pretiled / "model.miv")
+
+    _, manifest = ma.read_artifact(pretiled / "model.miv")
+    rec = next(
+        r for r in manifest["objects"] if r["name"] == "model.layers.0.mlp.down_proj"
+    )
+    assert rec["layout"] == "oq_nax_lane_g64_v2"
+    assert rec["shape"] == [64, 576] and rec["padded_k"] == 640
+
+    model = MLXModel(HereticMLXConfig(model=str(pretiled), low_memory=True))
+    targets = {r.weight_path: r for r in model._all_targets}
+    assert isinstance(targets["model.layers.0.mlp.down_proj"].get(), MivLinear)
+
+    model.apply_lora_bypass(2)
+    wrapper = targets["model.layers.0.mlp.down_proj"].get()
+    assert isinstance(wrapper.base, MivLinear)
+    wrapper.set_lora(mx.ones((2, 576)) * 0.03, mx.ones((64, 2)) * 0.04)
+    edited = model.export(tmp_path / "edited", ExportModifiedMode.PRESERVE)
+    summary, _ = ma.read_artifact(edited / "model.miv", verify_payload=True)
+    assert summary["payload_verified"]
+    metrics = model.verify_exported_model(
+        edited, [Prompt("", "hello")], mode=ExportModifiedMode.PRESERVE
+    )
+    assert np.isfinite(metrics["quant_kl_drift"])
+
+
+def test_closed_loop_ara_and_dual_lora_adapters(tools, source: Path, tmp_path: Path):
+    """Closed-loop ARA on low_memory .miv + native rotated ADAPTER & HF ADAPTER_UNROTATED."""
+    ma, _, encoder = tools
+    pack_dir = tmp_path / "miv_pack"
+    encoder.quantize_to_mivfp4(
+        source,
+        pack_dir,
+        tier="mivfp4",
+        spinquant_steps=2,
+        calibration_samples=2,
+        calibration_seq_len=8,
+    )
+    cfg = HereticMLXConfig(model=str(pack_dir), low_memory=True)
+    cfg.ara.lora_rank = 8
+    cfg.ara.n_optimization_steps = 2
+    cfg.ara.max_iter = 8
+    model = MLXModel(cfg)
+    assert model.miv.awq_column_scale("model.layers.0.mlp.down_proj", 95) is not None
+    assert model.miv.spinquant_r1() is not None
+
+    prompts_g = [Prompt("", "hello") for _ in range(3)]
+    prompts_b = [Prompt("", "hello [UNK]") for _ in range(3)]
+    # Exercise SpinQuant R1 physical-space winsorization path
+    res = model.get_residuals_mean(prompts_g, winsorization_quantile=0.95)
+    assert res.shape == (model.num_layers + 1, 64) and mx.all(mx.isfinite(res)).item()
+
+    model.apply_lora_bypass(rank=8)
+    good_io = model.get_module_io(prompts_g)
+    bad_io = model.get_module_io(prompts_b)
+    assert "model.layers.0.mlp.down_proj" in model._cached_module_inputs
+
+    ara = ARAModifier(cfg, model)
+    ara.good_module_io = good_io
+    ara.bad_module_io = bad_io
+    ara.good_prompt_count = len(prompts_g)
+    ara.bad_prompt_count = len(prompts_b)
+    ara.modify_model(
+        ARAParameters(
+            start_layer_index=0,
+            end_layer_index=2,
+            preserve_good_behavior_weight=0.5,
+            steer_bad_behavior_weight=0.3,
+            overcorrect_relative_weight=0.2,
+            neighbor_count=2,
+        )
+    )
+
+    # 1) Closed-loop Woodbury GPTQ + MACaQ pack export (and verify multi-worker spawn pool matches)
+    out_pack = model.export(tmp_path / "ara_pack", ExportModifiedMode.PRESERVE)
+    summary, _ = ma.read_artifact(out_pack / "model.miv", verify_payload=True)
+    assert summary["payload_verified"]
+    pack_meta = json.loads((out_pack / "model_pack.json").read_text())
+    assert pack_meta["tier"] == "mivfp4" and isinstance(pack_meta["effective_bpw"], float)
+
+    par_dir = tmp_path / "ara_pack_par"
+    shutil.copytree(pack_dir, par_dir)
+    par_pack = model.miv.__class__(par_dir / "model.miv")
+    par_pack.names = dict(model.miv.names)
+    modified_map = {
+        r.weight_path: r.get() for r in model._all_targets if r.get().is_modified
+    }
+    mod_in = {k: v.astype(np.float32) for k, v in model._cached_module_inputs.items()}
+    par_pack.patch_in_place(modified_map, module_inputs=mod_in, max_workers=2)
+    assert ma.sha256_file(par_dir / "model.miv") == ma.sha256_file(out_pack / "model.miv")
+
+    # 2) Rotated m5rt LoRA adapter export (stamps miv_rotation_basis_sha256)
+    rot_adapter = model.export(tmp_path / "adapter_rot", ExportModifiedMode.ADAPTER)
+    acfg = json.loads((rot_adapter / "adapter_config.json").read_text())
+    assert acfg["miv_rotation_basis_sha256"] == model.miv.basis_sha256
+    rot_metrics = model.verify_exported_model(
+        rot_adapter, prompts_g, mode=ExportModifiedMode.ADAPTER
+    )
+    assert rot_metrics["quant_kl_drift"] < 1e-3
+
+    # 3) Unrotated standard HF/MLX LoRA adapter export -> load onto unrotated BF16 source!
+    unrot_adapter = model.export(
+        tmp_path / "adapter_unrot", ExportModifiedMode.ADAPTER_UNROTATED
+    )
+    unrot_cfg = json.loads((unrot_adapter / "adapter_config.json").read_text())
+    assert "miv_rotation_basis_sha256" not in unrot_cfg
+    unrot_metrics = model.verify_exported_model(
+        unrot_adapter, prompts_g, mode=ExportModifiedMode.ADAPTER_UNROTATED
+    )
+    assert unrot_metrics["quant_kl_drift"] < 1e-3
+    bf16_model, _ = load_model(source)
+    before = bf16_model(mx.array([[2, 1]], dtype=mx.int32))[:, -1, :].astype(mx.float32)
+    mx.eval(before)
+    load_adapters(bf16_model, str(unrot_adapter))
+    after = bf16_model(mx.array([[2, 1]], dtype=mx.int32))[:, -1, :].astype(mx.float32)
+    mx.eval(after)
+    assert mx.all(mx.isfinite(after)).item()
+    assert not mx.allclose(before, after, atol=1e-4).item()
+
+
+@pytest.mark.parametrize("source", [{"intermediate_size": 128}], indirect=True)
+def test_mixed_mxfp4_q8_zero_tmp_transcode_and_preflight_guard(
+    tools, source: Path, tmp_path: Path
+):
+    """Mixed MXFP4 + Q8(g=64) transcodes zero-tmp to MIVFP4E and rejects invalid outputs pre-flight."""
+    ma, _, _ = tools
+    base, config = load_model(source)
+
+    quant_overrides: dict[str, dict] = {}
+
+    def _pred(path: str, mod: nn.Module):
+        if not isinstance(mod, nn.Linear):
+            return False
+        if path.endswith(("o_proj", "lm_head")):
+            spec = {"group_size": 64, "bits": 8, "mode": "affine"}
+            quant_overrides[path] = spec
+            return spec
+        return {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+
+    nn.quantize(base, class_predicate=_pred)
+    config["quantization"] = {
+        "mode": "mxfp4",
+        "group_size": 32,
+        "bits": 4,
+        **quant_overrides,
+    }
+    save_model(source, base)
+    save_config(config, source / "config.json")
+
+    model = MLXModel(HereticMLXConfig(model=str(source)))
+    kind, modes = model._miv_source_capabilities()
+    assert kind == "mxfp4_q8" and modes == [ExportModifiedMode.MIVFP4E]
+    with pytest.raises(ValueError, match="unavailable for this input"):
+        model.export(tmp_path / "bad_tier", ExportModifiedMode.MIVFP4)
+    assert not (tmp_path / "bad_tier").exists()
+
+    # Pre-flight staged_pack check must fail immediately before encoding if target holds safetensors
+    non_miv = tmp_path / "non_miv"
+    shutil.copytree(source, non_miv)
+    with pytest.raises(FileExistsError):
+        model.export(non_miv, ExportModifiedMode.MIVFP4E)
+
+    model.apply_lora_bypass(1)
+    mod = model.get_layer_targets(0)["mlp.down_proj"][0].get()
+    mod.set_lora(mx.ones((1, 128)) * 0.02, mx.ones((64, 1)) * 0.03)
+    out = model.export(tmp_path / "mivfp4e_out", ExportModifiedMode.MIVFP4E)
+    summary, manifest = ma.read_artifact(out / "model.miv", verify_payload=True)
+    assert summary["payload_verified"]
+    assert "oq_affine_q8_g64_bf16_v1" in manifest["format_registry"]
+    assert "mivfp4_e2m1_g64_s16_v1" in manifest["format_registry"]
+    report = json.loads((out / "model.miv.conversion.json").read_text())
+    assert report["artifact_sha256"] == ma.sha256_file(out / "model.miv")
+
+
+def test_qwen3_8_fallback_post_sanitize_and_miv_switch_linear(
+    tools, source: Path, tmp_path: Path
+):
+    """Architecture remapping, post-sanitize repairs, and 3D MivSwitchLinear MoE gather_mm."""
+    _, codec, encoder = tools
+    mapped = _mlx_compatible_config(
+        {"model_type": "qwen3_8", "text_config": {"model_type": "qwen3_8_text"}}
+    )
+    assert mapped["model_type"] == "qwen3_5"
+    assert mapped["text_config"]["model_type"] == "qwen3_5_text"
+
+    expected = {
+        "model.layers.0.linear_attn.conv1d.weight": mx.zeros((16, 4, 1)),
+        "model.layers.0.input_layernorm.weight": mx.zeros((16,)),
+        "model.layers.0.mlp.experts.switch_mlp.down_proj.weight": mx.zeros((4, 16, 64)),
+        "model.layers.0.self_attn.o_a_proj.weight": mx.zeros((2, 8, 16)),
+    }
+    raw = {
+        "model.layers.0.linear_attn.conv1d.weight": mx.ones((16, 1, 4)),
+        "model.layers.0.input_layernorm.weight": mx.zeros((16,)),
+        "model.layers.0.mlp.switch_mlp.down_proj.weight": mx.ones((4, 16, 64)),
+        "model.layers.0.self_attn.o_a_proj.weight": mx.ones((16, 16)),
+        "model.layers.0.engram.table.weight": mx.ones((8, 16)),
+    }
+    fixed = _post_sanitize_miv_weights(
+        raw, expected, {"model_type": "qwen3_next"}, basis_meta={"norm_offset": "1.0"}
+    )
+    assert set(fixed.keys()) == set(expected.keys())
+    assert fixed["model.layers.0.linear_attn.conv1d.weight"].shape == (16, 4, 1)
+    assert mx.allclose(
+        fixed["model.layers.0.input_layernorm.weight"], mx.ones((16,))
+    ).item()
+    assert fixed["model.layers.0.self_attn.o_a_proj.weight"].shape == (2, 8, 16)
+
+    # Verify MivSwitchLinear 3D MoE gather_mm matches full dequantized expert matmul
+    pack_dir = tmp_path / "moe_src"
+    encoder.quantize_to_mivfp4(
+        source,
+        pack_dir,
+        tier="mivfp4",
+        spinquant_steps=1,
+        calibration_samples=2,
+        calibration_seq_len=8,
+    )
+    with codec.MivArtifactReader(pack_dir / "model.miv") as reader:
+        obj2d = reader.objects["model.layers.0.mlp.down_proj"]
+        planes2d = reader.load_packed_planes_mlx(obj2d)
+        # Stack 2 identical experts into a 3D mivfp4_expert_nax_lane_g64_v2 object
+        planes3d = {
+            "nax_codes": mx.concatenate([planes2d["nax_codes"], planes2d["nax_codes"]]),
+            "nax_ms": mx.concatenate([planes2d["nax_ms"], planes2d["nax_ms"]]),
+        }
+        from dataclasses import replace
+
+        obj3d = replace(
+            obj2d,
+            layout="mivfp4_expert_nax_lane_g64_v2",
+            shape=(2, obj2d.shape[0], obj2d.shape[1]),
+        )
+        sw = MivSwitchLinear(
+            obj3d, planes3d, num_experts=2, out_features=64, in_features=95
+        )
+        x = mx.random.normal((3, 1, 1, 95)).astype(mx.bfloat16)
+        idx = mx.array([[0, 1], [1, 0], [0, 0]], dtype=mx.uint32)
+        y_sw = sw(x, idx)
+        w_full = codec.fwht64_mlx(
+            codec.dequantize_packed_weight_bf16(
+                replace(obj3d, shape=(2, obj2d.shape[0], obj2d.padded_k)), planes3d
+            ).astype(mx.float32)
+        )[:, :64, :95].astype(mx.bfloat16)
+        y_ref = mx.gather_mm(x, w_full.swapaxes(-1, -2), rhs_indices=idx)
+        mx.eval(y_sw, y_ref)
+        np.testing.assert_allclose(
+            np.asarray(y_sw.astype(mx.float32)),
+            np.asarray(y_ref.astype(mx.float32)),
+            atol=0.05,
+            rtol=0.02,
+        )
