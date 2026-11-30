@@ -51,7 +51,24 @@ Heretic-MLX inspects every modifiable linear layer dynamically, supporting all s
 | **MXFP8** (`mxfp8`, `g=32`) | Yes | `preserve` (re-pack as MXFP8) | `+0.00 GB` |
 | **oQ4e / oQ5 / oQ6 / oQ8** (mixed-precision `affine`) | Yes | `preserve` (keeps exact per-layer bit-width & `group_size`) | `+0.00 GB` |
 | **Standard MLX 4/5/6/8-bit `affine`** | Yes | `preserve` | `+0.00 GB` |
+| **ninfer-metal MIVFP4 / MIVFP4E** (`model.miv`, v2) | Yes | Preserves the input tier, per-object format, layout and rotation basis | Same `.miv` size |
 | **MXFP4** (`mxfp4`, `g=32`) | Yes | `affine6` (or pass `--export-modified-mode preserve` / `adapter`) | `+1.61 GB` (`preserve`: `+0 GB`, `adapter`: `~164 MB`) |
+
+#### ninfer-metal MIVFP4 and MIVFP4E
+
+Point `NINFER_METAL_ROOT` at a ninfer-metal checkout with `encoder/`, `packer/` and `qlora/`. A sibling checkout named `ninfer-metal` or `omlx-backend-m5ultra-ninfer` is detected automatically.
+
+```sh
+export NINFER_METAL_ROOT=/path/to/ninfer-metal
+uv run heretic-mlx /models/Qwen3.8-27B-MIVFP4 \
+  --output /models/Qwen3.8-27B-MIVFP4-edited --auto-select --verify-export
+```
+
+Pass the pack directory or the `.miv` file alongside its `config.json`, tokenizer and any declared rotation basis. If an ordinary MLX checkpoint also contains a cached `.miv`, pass the artifact filename to select it explicitly. Heretic decodes the text weights to BF16 in memory and applies the stored FWHT64 transform where present. Allow about two bytes per parameter for working weights, plus temporary buffers. Export verification loads a second model.
+
+For either input tier, `auto`, `preserve` or the input's own tier name keeps the exported `model.miv` exactly the same size as the input file. Both the Gaussian and E2M1 codebooks are supported. Only edited projections are requantized using their original codebook, group size and layout. The export retains the original SpinQuant/AWQ basis, precision assignments and untouched objects, including embedded MTP weights. An unmodified model produces a byte-identical `model.miv`. Use `--verify-export` to measure the effect of requantization on the selected prompts.
+
+For a full-precision input, select `--export-modified-mode mivfp4` or `--export-modified-mode mivfp4e` to run ninfer-metal's closed-loop encoder on the merged checkpoint. Allow disk space for this temporary checkpoint. For a standard MLX MXFP4 input, `--export-modified-mode mivfp4` merges edits in MXFP4 and runs ninfer-metal's E2M1 transcoder. Save to a separate output directory. Later MIV trials can update that pack when the companion files match.
 
 #### Verified Apple Silicon Benchmarks (M5 Ultra 256 GB)
 

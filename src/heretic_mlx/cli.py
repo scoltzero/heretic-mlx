@@ -59,7 +59,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="heretic-mlx",
         description="MLX-native Heretic 2.2 (ARA + MPOA | MXFP4 / oQ | Pluggable Scorers)",
     )
-    p.add_argument("model", nargs="?", help="Local MLX/MXFP4/oQ model directory or HF repo ID")
+    p.add_argument("model", nargs="?", help="MLX model, MIVFP4/MIVFP4E model pack or .miv file, or HF repo ID")
     p.add_argument("--tokenizer", type=str, default=None, help="Optional separate tokenizer directory/repo (for weights-only MXFP4 folders)")
     p.add_argument("--config", type=str, default=None, help="Path to TOML config file (supports upstream Heretic 2.2 presets)")
     p.add_argument("--output", "-o", type=str, default=None, help="Output directory for modified model")
@@ -73,7 +73,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--export-modified-mode",
         choices=[m.value for m in ExportModifiedMode],
         default=None,
-        help="Precision for modified layers on export: auto, preserve (+0GB), affine5, affine6, affine8, mxfp8, bf16, adapter",
+        help="Export precision or format. For MIVFP4/MIVFP4E inputs, auto and preserve keep the original tier.",
     )
     p.add_argument(
         "--components",
@@ -497,19 +497,23 @@ def run_heretic_mlx(config: HereticMLXConfig) -> Path | None:
                 out_dir = questionary.text("Output folder path:", default=default_out).ask()
                 if not out_dir:
                     continue
+                available_modes = model.export_modes()
                 mode_choice = questionary.select(
                     "Export precision for modified layers:",
-                    choices=[
-                        questionary.Choice("auto (MXFP4 -> affine6, oQ -> preserve)", ExportModifiedMode.AUTO),
-                        questionary.Choice("preserve (re-pack to original format, +0 GB)", ExportModifiedMode.PRESERVE),
-                        questionary.Choice("affine5 (5-bit affine, g=64, compact)", ExportModifiedMode.AFFINE5),
-                        questionary.Choice("affine6 (6-bit affine, g=64, balanced)", ExportModifiedMode.AFFINE6),
-                        questionary.Choice("affine8 (8-bit affine, g=64, high precision)", ExportModifiedMode.AFFINE8),
-                        questionary.Choice("mxfp8 (8-bit mxfp8, g=32)", ExportModifiedMode.MXFP8),
-                        questionary.Choice("bf16 (uncompressed modified layers)", ExportModifiedMode.BF16),
-                        questionary.Choice("adapter (mlx-lm LoRA adapter only, ~100-250 MB)", ExportModifiedMode.ADAPTER),
-                    ],
-                    default=config.export_modified_mode,
+                    choices=[questionary.Choice(label, mode) for mode, label in (
+                        (ExportModifiedMode.AUTO, "auto (MXFP4 -> affine6, oQ and MIV packs -> preserve)"),
+                        (ExportModifiedMode.PRESERVE, "preserve (re-pack to original format)"),
+                        (ExportModifiedMode.MIVFP4, "mivfp4 (ninfer-metal model pack)"),
+                        (ExportModifiedMode.MIVFP4E, "mivfp4e (ninfer-metal model pack)"),
+                        (ExportModifiedMode.AFFINE5, "affine5 (5-bit affine, g=64, compact)"),
+                        (ExportModifiedMode.AFFINE6, "affine6 (6-bit affine, g=64, balanced)"),
+                        (ExportModifiedMode.AFFINE8, "affine8 (8-bit affine, g=64, high precision)"),
+                        (ExportModifiedMode.MXFP8, "mxfp8 (8-bit mxfp8, g=32)"),
+                        (ExportModifiedMode.BF16, "bf16 (uncompressed modified layers)"),
+                        (ExportModifiedMode.ADAPTER, "adapter (mlx-lm LoRA adapter only, ~100-250 MB)"),
+                    ) if mode in available_modes],
+                    default=(config.export_modified_mode if config.export_modified_mode in available_modes
+                             else ExportModifiedMode.AUTO),
                 ).ask()
                 if mode_choice is None:
                     continue

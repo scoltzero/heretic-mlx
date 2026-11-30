@@ -73,7 +73,7 @@ def save_reproduction_manifest(
     hashes: dict[str, str] = {}
     for file_path in sorted(export_dir.iterdir()):
         if file_path.is_file() and (
-            file_path.suffix == ".safetensors" or file_path.name == "config.json"
+            file_path.suffix in (".safetensors", ".miv") or file_path.name in ("config.json", "model_pack.json")
         ):
             hashes[file_path.name] = compute_file_sha256(file_path)
 

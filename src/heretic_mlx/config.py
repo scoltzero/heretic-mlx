@@ -23,6 +23,8 @@ class ExportModifiedMode(str, Enum):
     """How modified projection layers are written when exporting quantized models."""
 
     AUTO = "auto"  # MXFP4 -> affine6; oQ/affine -> preserve; BF16 -> bf16
+    MIVFP4 = "mivfp4"
+    MIVFP4E = "mivfp4e"
     AFFINE5 = "affine5"  # Upgrade modified layers to 5-bit affine (group_size=64, ~+0.7 GB on 27B)
     AFFINE6 = "affine6"  # Upgrade modified layers to 6-bit affine (group_size=64, ~+1.5 GB on 27B)
     AFFINE8 = "affine8"  # Upgrade modified layers to 8-bit affine (group_size=64)
@@ -30,6 +32,9 @@ class ExportModifiedMode(str, Enum):
     BF16 = "bf16"  # Store modified layers uncompressed in bfloat16
     PRESERVE = "preserve"  # Re-quantize modified layers back to their original format (+0 GB)
     ADAPTER = "adapter"  # Export mlx-lm compatible LoRA adapter only (~100-250 MB, 0 base rewrite)
+
+
+MIV_EXPORT_MODES = (ExportModifiedMode.MIVFP4, ExportModifiedMode.MIVFP4E)
 
 
 @dataclass

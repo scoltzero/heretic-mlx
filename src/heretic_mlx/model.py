@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from os.path import commonprefix
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import mlx.core as mx
@@ -26,7 +27,8 @@ from mlx_lm.utils import save_config, save_model
 from rich.console import Console
 from tqdm import tqdm
 
-from .config import ExportModifiedMode, HereticMLXConfig, Prompt
+from .config import MIV_EXPORT_MODES, ExportModifiedMode, HereticMLXConfig, Prompt
+from .miv import MivPack, find_artifact, native_tools, staged_pack
 from .quant import (
     LayerResidualCapture,
     LoRABypassLinear,
@@ -249,6 +251,7 @@ class MLXModel:
         self._lora_applied = False
         self._lora_rank = 0
         self._residual_wrappers_installed = False
+        self.miv: MivPack | None = None
 
         if preloaded is not None:
             self.model, self.tokenizer, self.model_config, self.model_dir = preloaded
@@ -259,12 +262,18 @@ class MLXModel:
             tokenizer_config = (
                 {"trust_remote_code": True} if config.trust_remote_code else {}
             )
-            if config.tokenizer is not None:
-                self.tokenizer_dir = _resolve_model_dir(config.tokenizer)
-                self.model, self.model_config = mlx_load_model(
-                    self.model_dir,
-                    trust_remote_code=config.trust_remote_code,
-                )
+            artifact = find_artifact(self.model_dir)
+            if artifact is not None or config.tokenizer is not None:
+                if artifact is not None:
+                    self.miv = MivPack(artifact)
+                    self.model_dir = artifact.parent
+                    console.print(f"* Decoding {self.miv.tier.value.upper()} into BF16 working weights for MLX...")
+                    self.model, self.model_config = self.miv.load_model(), self.miv.config
+                else:
+                    self.model, self.model_config = mlx_load_model(
+                        self.model_dir, trust_remote_code=config.trust_remote_code,
+                    )
+                self.tokenizer_dir = _resolve_model_dir(config.tokenizer) if config.tokenizer else self.model_dir
                 self.tokenizer = mlx_load_tokenizer(
                     self.tokenizer_dir,
                     tokenizer_config_extra=tokenizer_config,
@@ -312,6 +321,11 @@ class MLXModel:
                     if spec is not None
                     else "unquantized"
                 )
+                if self.miv is not None:
+                    name = self.miv.names.get(ref.weight_path)
+                    if name is None:
+                        raise ValueError(f"Cannot map MLX projection {ref.weight_path} back to its MIV object.")
+                    qlabel = f"{self.miv.formats[name]} (BF16 in MLX)"
                 quant_summary[qlabel] = quant_summary.get(qlabel, 0) + 1
             self._targets_by_layer.append(layer_map)
 
@@ -319,7 +333,6 @@ class MLXModel:
             raise RuntimeError(
                 f"No modifiable modules matched target_components={config.target_components}."
             )
-
         console.print(
             f"* Loaded MLX model with [bold]{self.num_layers}[/] layers "
             f"(prefix: [cyan]{self._layers_prefix}[/])"
@@ -763,6 +776,31 @@ class MLXModel:
         mx.clear_cache()
         return prev_text
 
+    def export_modes(self) -> list[ExportModifiedMode]:
+        if self.miv is not None:
+            return [ExportModifiedMode.AUTO, ExportModifiedMode.PRESERVE, self.miv.tier]
+        for cfg in (self.model_config, self._get_text_config_dict()):
+            quant = cfg.get("quantization") or cfg.get("quantization_config")
+            if quant:
+                modes = [m for m in ExportModifiedMode if m not in MIV_EXPORT_MODES]
+                if (
+                    isinstance(quant, dict)
+                    and (quant.get("mode") or quant.get("quant_method")) == "mxfp4"
+                    and all(
+                        spec.get("mode", "mxfp4") == "mxfp4" and spec.get("bits", 4) == 4
+                        for spec in quant.values() if isinstance(spec, dict)
+                    )
+                ):
+                    modes.append(ExportModifiedMode.MIVFP4)
+                return modes
+        return list(ExportModifiedMode)
+
+    def _check_export_mode(self, mode: ExportModifiedMode) -> None:
+        modes = self.export_modes()
+        if mode not in modes:
+            raise ValueError(f"Export mode {mode.value} is unavailable for this input. "
+                             f"Supported modes: {', '.join(m.value for m in modes)}")
+
     def export(
         self,
         output_dir: str | Path,
@@ -777,8 +815,13 @@ class MLXModel:
         without reloading the base model from disk.
         """
         out_path = Path(output_dir).expanduser()
-        out_path.mkdir(parents=True, exist_ok=True)
         mode = export_mode or self.config.export_modified_mode
+        self._check_export_mode(mode)
+        if self.miv is not None or mode in MIV_EXPORT_MODES:
+            self._export_miv(out_path, mode, keep_lora_active)
+            return out_path
+
+        out_path.mkdir(parents=True, exist_ok=True)
 
         if mode == ExportModifiedMode.ADAPTER:
             return self._export_adapter_only(out_path)
@@ -888,6 +931,44 @@ class MLXModel:
         )
         return out_path
 
+    def _export_miv(self, output: Path, mode: ExportModifiedMode, keep_lora_active: bool) -> None:
+        ma, _, encoder = native_tools()
+        modified = {
+            ref.weight_path: mod for ref in self._all_targets
+            if isinstance((mod := ref.get()), LoRABypassLinear) and mod.is_modified
+        }
+        with staged_pack(output, self.model_dir) as dest:
+            if self.miv is not None:
+                self.miv.write(dest, modified)
+                self._copy_tokenizer_and_aux_files(dest)
+            else:
+                with TemporaryDirectory(dir=dest.parent) as tmp:
+                    # Preserve packed MXFP4 for native E2M1 transcode and float weights for calibration.
+                    merged = self.export(tmp, ExportModifiedMode.PRESERVE, keep_lora_active=True)
+                    console.print(f"* Encoding {mode.value.upper()} with ninfer-metal...")
+                    report = encoder.quantize_to_mivfp4(
+                        merged, dest, source_repo=self.config.model, tier=mode.value, closed_loop=True,
+                    )
+                    actual = MivPack(dest / "model.miv").tier
+                    if actual != mode:
+                        raise ValueError(f"The native encoder produced {actual.value}, expected {mode.value}.")
+                    report.update(artifact=str(output.resolve() / "model.miv"), output_path=str(output.resolve()))
+                    ma._conversion_report_path(dest / "model.miv").write_text(
+                        json.dumps(report, indent=2, sort_keys=True) + "\n"
+                    )
+        if not keep_lora_active:
+            if self.miv is not None:
+                exported = MivPack(output / "model.miv")
+                exported.names = self.miv.names
+                exported.update_bases(modified)
+                self.miv, self.model_dir = exported, output
+            else:
+                for ref in self._all_targets:
+                    if ref.weight_path in modified:
+                        ref.set(modified[ref.weight_path].merge_to_module(ExportModifiedMode.PRESERVE)[0])
+            self.remove_lora_bypass()
+        console.print(f"* Exported [bold]{len(modified)}[/] modified modules to [green]{output / 'model.miv'}[/]")
+
     def _save_model_with_extra_weights(
         self,
         out_path: Path,
@@ -978,7 +1059,12 @@ class MLXModel:
         pre_logprobs = log_softmax(pre_logits)
         mx.eval(pre_logprobs)
 
-        if mode == ExportModifiedMode.ADAPTER:
+        artifact = find_artifact(exp_path)
+        if artifact is not None:
+            exported = MivPack(artifact)
+            reloaded_m = exported.load_model()
+            export_bytes = exported.weight_bytes
+        elif mode == ExportModifiedMode.ADAPTER:
             assert self.model_dir is not None
             reloaded_m, _ = mlx_load_model(
                 self.model_dir, trust_remote_code=self.config.trust_remote_code
@@ -996,6 +1082,8 @@ class MLXModel:
             if self.model_dir is not None
             else 0
         )
+        if self.miv is not None:
+            orig_bytes = self.miv.weight_bytes
 
         # Compute logits on reloaded model
         rows: list[mx.array] = []
@@ -1042,11 +1130,13 @@ class MLXModel:
             "tokenizer.json",
             "tokenizer_config.json",
             "tokenizer.model",
+            "tiktoken.model",
             "vocab.json",
             "merges.txt",
             "special_tokens_map.json",
             "added_tokens.json",
             "chat_template.jinja",
+            "chat_template.json",
             "generation_config.json",
             "preprocessor_config.json",
             "processor_config.json",
