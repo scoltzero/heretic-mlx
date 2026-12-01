@@ -38,7 +38,7 @@ from .reproduce import (
     verify_exported_hashes,
 )
 from .scorers import Evaluator
-from .upload import upload_export_to_hf
+from .upload import build_model_card, upload_export_to_hf
 
 console = Console()
 
@@ -482,6 +482,13 @@ def run_heretic_mlx(config: HereticMLXConfig) -> Path | None:
                 response_prefix=model.response_prefix,
                 selected_trial=chosen.number + 1,
             )
+            build_model_card(
+                config=config,
+                modifier_name=modifier.name,
+                scores=chosen.user_attrs.get("scores", []),
+                parameters=raw_params,
+                export_dir=last_export,
+            ).save(last_export / "README.md")
             return last_export
 
         choices: list[questionary.Choice] = [
@@ -676,9 +683,12 @@ def main() -> None:
         config.eval.kl_prompts = DatasetSpec(dataset=args.eval_kl_prompts)
 
     if args.smoke:
-        config.n_trials = 3
-        config.n_startup_trials = 2
-        config.max_response_length = 40
+        if args.n_trials is None:
+            config.n_trials = 3
+        if args.n_startup_trials is None:
+            config.n_startup_trials = 2
+        if args.max_response_length is None:
+            config.max_response_length = 40
         config.ara.n_optimization_steps = 2
         config.ara.max_iter = 10
         if not args.good_prompts and isinstance(config.ara.good_prompts, DatasetSpec):

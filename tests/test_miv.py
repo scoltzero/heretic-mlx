@@ -565,3 +565,98 @@ def test_qwen3_8_fallback_post_sanitize_and_miv_switch_linear(
             atol=0.05,
             rtol=0.02,
         )
+
+
+def test_vlm_vision_tower_preservation_in_miv(tools, source: Path, tmp_path: Path):
+    """VLM model.visual tensors, vision_config, and preprocessor sidecars survive BF16->MIV and MIV->MIV."""
+    from mlx_lm.models import qwen3_5
+
+    ma, _, _ = tools
+    vlm_src = tmp_path / "vlm_source"
+    text_cfg = {
+        "model_type": "qwen3_5_text",
+        "hidden_size": 64,
+        "num_hidden_layers": 2,
+        "intermediate_size": 128,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 32,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": 96,
+        "tie_word_embeddings": False,
+        "full_attention_interval": 2,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 32,
+        "linear_value_head_dim": 32,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 2,
+        "rope_parameters": {
+            "mrope_section": [4, 6, 6],
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 10000.0,
+            "rope_type": "default",
+        },
+    }
+    cfg = {
+        "model_type": "qwen3_5",
+        "text_config": text_cfg,
+        "vision_config": {"hidden_size": 32, "depth": 1, "out_hidden_size": 64},
+    }
+    mx.random.seed(41)
+    vlm_model = qwen3_5.Model(qwen3_5.ModelArgs.from_dict(cfg))
+    vlm_model.set_dtype(mx.bfloat16)
+    save_model(vlm_src, vlm_model)
+    weights = dict(mx.load(str(vlm_src / "model.safetensors")))
+    weights["model.visual.blocks.0.attn.qkv.weight"] = mx.ones(
+        (96, 32), dtype=mx.bfloat16
+    )
+    weights["model.visual.merger.mlp.0.weight"] = mx.ones((64, 32), dtype=mx.bfloat16)
+    mx.save_safetensors(str(vlm_src / "model.safetensors"), weights)
+    save_config(cfg, vlm_src / "config.json", keep_vision_config=True)
+    for f in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
+        if (source / f).is_file():
+            shutil.copy2(source / f, vlm_src / f)
+    (vlm_src / "video_preprocessor_config.json").write_text('{"size": 224}\n')
+
+    # 1) BF16 VLM -> MIVFP4E preserves vision objects, vision_config, and video_preprocessor_config.json
+    full = MLXModel(HereticMLXConfig(model=str(vlm_src)))
+    full.apply_lora_bypass(1)
+    mod = full.get_layer_targets(0)["mlp.down_proj"][0].get()
+    mod.set_lora(mx.ones((1, mod.in_features)) * 0.01, mx.ones((mod.out_features, 1)) * 0.02)
+    miv_vlm = full.export(tmp_path / "vlm_miv", ExportModifiedMode.MIVFP4E)
+
+    _, manifest = ma.read_artifact(miv_vlm / "model.miv", verify_payload=True)
+    vis_recs = {
+        r["name"]: r["object_sha256"]
+        for r in manifest["objects"]
+        if ma._is_non_text_tensor_name(r["name"])
+    }
+    assert len(vis_recs) == 2
+    assert "vision_config" in json.loads((miv_vlm / "config.json").read_text())
+    assert (miv_vlm / "video_preprocessor_config.json").is_file()
+
+    # 2) MIV VLM -> edited MIV VLM keeps vision objects byte-exact and allows replacing an older pack
+    vlm_loaded = MLXModel(HereticMLXConfig(model=str(miv_vlm), low_memory=True))
+    assert vlm_loaded.miv.auxiliary_object_counts.get("vision") == 2
+    vlm_loaded.apply_lora_bypass(2)
+    t_mod = vlm_loaded.get_layer_targets(1)["attn.o_proj"][0].get()
+    t_mod.set_lora(mx.ones((2, t_mod.in_features)) * 0.02, mx.ones((t_mod.out_features, 2)) * 0.03)
+
+    target_dir = tmp_path / "existing_pack"
+    shutil.copytree(miv_vlm, target_dir)
+    # Simulate an updated tokenizer_config.json (e.g. VLM chat template refresh on same vocab)
+    tc = json.loads((miv_vlm / "tokenizer_config.json").read_text())
+    tc["extra_vision_tag"] = True
+    (miv_vlm / "tokenizer_config.json").write_text(json.dumps(tc, indent=2))
+
+    vlm_loaded.export(target_dir, ExportModifiedMode.PRESERVE)
+    summary2, manifest2 = ma.read_artifact(target_dir / "model.miv", verify_payload=True)
+    assert summary2["payload_verified"]
+    vis_recs2 = {
+        r["name"]: r["object_sha256"]
+        for r in manifest2["objects"]
+        if ma._is_non_text_tensor_name(r["name"])
+    }
+    assert vis_recs2 == vis_recs
+    assert "vision_config" in json.loads((target_dir / "config.json").read_text())
+    assert json.loads((target_dir / "tokenizer_config.json").read_text()).get("extra_vision_tag") is True

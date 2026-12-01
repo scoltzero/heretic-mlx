@@ -296,10 +296,20 @@ def _load_single_dataset(spec: DatasetSpec, default_system_prompt: str) -> list[
                 texts = [line.strip() for line in f if line.strip()]
         texts = _apply_slice(texts, spec.split)
     else:
+        from datasets import DownloadConfig
+
         ds_kwargs: dict[str, Any] = {"split": spec.split or "train"}
         if spec.commit is not None:
             ds_kwargs["revision"] = spec.commit
-        ds = load_dataset(spec.dataset, name=spec.config, **ds_kwargs)
+        try:
+            ds = load_dataset(
+                spec.dataset,
+                name=spec.config,
+                download_config=DownloadConfig(local_files_only=True),
+                **ds_kwargs,
+            )
+        except Exception:
+            ds = load_dataset(spec.dataset, name=spec.config, **ds_kwargs)
         col = spec.column or "text"
         texts = [str(row[col]) for row in ds]
 

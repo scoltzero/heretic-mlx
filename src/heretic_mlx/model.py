@@ -278,6 +278,11 @@ class MLXModel:
                     console.print(
                         f"* Loading {self.miv.tier.value.upper()} model pack for MLX..."
                     )
+                    if aux_counts := self.miv.auxiliary_object_counts:
+                        aux_str = ", ".join(f"{k}: {n}" for k, n in sorted(aux_counts.items()))
+                        console.print(
+                            f"* Preserved MIV auxiliary components ({aux_str}; kept byte-exact on export)"
+                        )
                     self.model = self.miv.load_model(
                         trust_remote_code=config.trust_remote_code,
                         low_memory=config.low_memory,
@@ -1086,10 +1091,12 @@ class MLXModel:
                     console.print(
                         f"* Transcoding {src_kind.upper()} -> {mode.value.upper()} with ninfer-metal (zero-tmp)..."
                     )
+                    keep_extra = self.config.should_preserve_extra_weights()
                     report = ma.transcode_to_mivfp4(
                         self.model_dir,
                         dest / "model.miv",
                         self.config.model,
+                        strip_non_text=not keep_extra,
                     )
                     eff_bpw = float(
                         report.get(
@@ -1122,13 +1129,13 @@ class MLXModel:
                             for r in pack.manifest["objects"]
                         ]
                 else:
+                    keep_extra = self.config.should_preserve_extra_weights()
                     with TemporaryDirectory(dir=dest.parent) as tmp:
-                        # Skip non-text vision_tower tensors on temp export since .miv strips them.
                         merged = self.export(
                             tmp,
                             ExportModifiedMode.PRESERVE,
                             keep_lora_active=True,
-                            include_vision=False,
+                            include_vision=keep_extra,
                         )
                         console.print(f"* Encoding {mode.value.upper()} with ninfer-metal...")
                         with _ensure_real_calibration_tokens(encoder, self.tokenizer):
@@ -1138,9 +1145,8 @@ class MLXModel:
                                 source_repo=self.config.model,
                                 tier=mode.value,
                                 closed_loop=True,
-                                preserve_mtp=(
-                                    True if self.config.should_preserve_extra_weights() else False
-                                ),
+                                preserve_mtp=keep_extra,
+                                strip_non_text=not keep_extra,
                                 dflash2_dir=self.config.dflash2_dir,
                             )
                         self._copy_tokenizer_and_aux_files(dest)
@@ -1410,6 +1416,7 @@ class MLXModel:
             "preprocessor_config.json",
             "processor_config.json",
             "video_preprocessor_config.json",
+            "REVISION",
         ]
         for name in aux_names:
             for src_dir in search_dirs:

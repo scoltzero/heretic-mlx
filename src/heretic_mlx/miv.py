@@ -36,7 +36,6 @@ _ARTIFACT_SUFFIXES = (".miv", ".omlxm5")
 _IMMUTABLE_TOKENIZER_FILES = frozenset(
     {
         "tokenizer.json",
-        "tokenizer_config.json",
         "tokenizer.model",
         "tiktoken.model",
         "vocab.json",
@@ -194,7 +193,11 @@ def staged_pack(output: Path, source_dir: Path | None):
                 raise FileExistsError(
                     f"The existing MIV pack has a different {fname}. Choose a separate directory: {output}"
                 )
-        for stale in ("miv_rotation_basis.safetensors", "model.miv.conversion.json"):
+        for stale in (
+            "miv_rotation_basis.safetensors",
+            "model.miv.conversion.json",
+            "model.miv.quantization.json",
+        ):
             if (output / stale).is_file() and not (pack / stale).is_file():
                 (output / stale).unlink()
         for item in sorted(pack.iterdir(), key=lambda p: p.name == "model.miv"):
@@ -488,6 +491,18 @@ class MivPack:
         )
 
     @property
+    def auxiliary_object_counts(self) -> dict[str, int]:
+        ma, _, _ = native_tools()
+        counts: dict[str, int] = {}
+        for rec in self.manifest["objects"]:
+            name = str(rec["name"])
+            if ma._is_non_text_tensor_name(name):
+                counts["vision"] = counts.get("vision", 0) + 1
+            elif ma._is_mtp_object_name(name):
+                counts["mtp"] = counts.get("mtp", 0) + 1
+        return counts
+
+    @property
     def effective_bpw(self) -> float:
         if isinstance(self.metadata.get("effective_bpw"), (int, float)):
             return float(self.metadata["effective_bpw"])
@@ -498,7 +513,9 @@ class MivPack:
         q_bytes = 0
         q_weights = 0
         for rec in self.manifest["objects"]:
-            if str(rec["format"]).startswith("direct_"):
+            if str(rec["format"]).startswith("direct_") or ma._is_non_text_tensor_name(
+                str(rec["name"])
+            ):
                 continue
             q_bytes += int(rec["object_bytes"])
             shp = rec["shape"]
