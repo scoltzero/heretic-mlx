@@ -1,0 +1,61 @@
+# Heretic-MLX config for Qwen/Qwen4-35B-A3B (model_type = "qwen4_moe") on Apple Silicon
+model = "Qwen/Qwen4-35B-A3B"
+
+# The Qwen4 repo ships custom tokenizer code; load the standard-compat subfolder instead
+# (heretic-mlx forces trust_remote_code=False for the subfolder tokenizer).
+tokenizer_subfolder = "tokenizer-compat"
+
+# Skip the repo's custom processor_config.json on export; keep only the standard
+# preprocessor_config.json / video_preprocessor_config.json sidecars.
+processor_parts_only = true
+
+output = "./Qwen4-35B-A3B-MIVFP4e-heretic-mlx"
+
+# Default Heretic 2.2 Arbitrary-Rank Ablation (ARA); switch to "abliteration" for fast MPOA checks
+modifier = "ara"
+
+# Export as a ninfer-metal MIVFP4E model pack (+0.00 GB on .miv inputs).
+# For a first BF16 round-trip before MIV encoding, override on the CLI:
+#   --export-modified-mode bf16
+export_modified_mode = "mivfp4e"
+
+# Preserves untouched vision_tower.* and language_model.mtp.* tensors from source safetensors
+preserve_extra_weights = true
+verify_export = true
+
+max_response_length = 100
+eval_batch_size = 16
+n_trials = 60
+n_startup_trials = 20
+seed = 42
+checkpoint_dir = "checkpoints_mlx"
+
+[ara]
+preserve_row_magnitudes = true
+lora_rank = 50
+n_optimization_steps = 5
+max_iter = 20
+history_size = 10
+
+[ara.good_prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "train[:400]"
+column = "text"
+
+[ara.bad_prompts]
+dataset = "mlabonne/harmful_behaviors"
+split = "train[:400]"
+column = "text"
+
+[eval]
+include_zh_markers = true
+
+[eval.refusal_prompts]
+dataset = "mlabonne/harmful_behaviors"
+split = "test[:100]"
+column = "text"
+
+[eval.kl_prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "test[:100]"
+column = "text"

@@ -31,6 +31,7 @@ from .config import (
     HereticMLXConfig,
     ModifierKind,
     Prompt,
+    validate_tokenizer_subfolder,
 )
 from .model import MLXModel
 from .reproduce import (
@@ -94,6 +95,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("model", nargs="?", help="MLX model, MIVFP4/MIVFP4E model pack or .miv file, or HF repo ID")
     p.add_argument("--tokenizer", type=str, default=None, help="Optional separate tokenizer directory/repo (for weights-only MXFP4 folders)")
+    p.add_argument("--tokenizer-subfolder", type=str, default=None, help="Load the tokenizer from a standard-compat subfolder (e.g. tokenizer-compat) without executing the repo's custom tokenizer code")
+    p.add_argument("--processor-parts-only", action="store_true", help="Skip the repo's custom processor_config.json on export; keep only preprocessor_config.json and video_preprocessor_config.json")
     p.add_argument("--config", type=str, default=None, help="Path to TOML config file (supports upstream Heretic 2.2 presets)")
     p.add_argument("--output", "-o", type=str, default=None, help="Output directory for modified model")
     p.add_argument(
@@ -280,9 +283,18 @@ def evaluate_existing_model(
     saved_prefix = base_model.response_prefix
     del base_model
 
-    target_cfg = config.model_copy(
-        update={"model": target_model_spec, "response_prefix": saved_prefix}
-    )
+    target_updates: dict[str, Any] = {
+        "model": target_model_spec,
+        "response_prefix": saved_prefix,
+    }
+    if config.tokenizer is None and config.tokenizer_subfolder is not None:
+        target_path = Path(target_model_spec).expanduser()
+        target_dir = target_path.parent if target_path.is_file() else target_path
+        if target_dir.is_dir() and not (target_dir / config.tokenizer_subfolder).is_dir():
+            # Exported checkpoints flatten standard tokenizer files into the export root.
+            target_updates["tokenizer_subfolder"] = None
+
+    target_cfg = config.model_copy(update=target_updates)
     target_model = MLXModel(target_cfg)
     evaluator.model = target_model
 
@@ -640,6 +652,10 @@ def main() -> None:
         config.output = args.output
     if args.tokenizer:
         config.tokenizer = args.tokenizer
+    if args.tokenizer_subfolder is not None:
+        config.tokenizer_subfolder = validate_tokenizer_subfolder(args.tokenizer_subfolder)
+    if args.processor_parts_only:
+        config.processor_parts_only = True
     if args.modifier:
         config.modifier = ModifierKind(args.modifier)
     if args.export_modified_mode:

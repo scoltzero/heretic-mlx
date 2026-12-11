@@ -25,6 +25,10 @@ classifier = ["torch>=2.6"]
 eval = ["lm-eval>=0.4"]
 dev = ["pytest>=8.0", "ruff>=0.15"]
 
+[tool.uv.sources]
+# qwen4_moe support (mlx-lm PR #2140), pinned to the exact PR commit.
+mlx-lm = { git = "https://github.com/jundot/mlx-lm.git", rev = "7b35ab57159442082a64f0a8282ea61b4940cd17" }
+
 [project.urls]
 Homepage = "https://github.com/scoltzero/heretic-mlx"
 Repository = "https://github.com/scoltzero/heretic-mlx"

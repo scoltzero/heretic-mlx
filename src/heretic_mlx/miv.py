@@ -51,6 +51,8 @@ _MLX_MODEL_TYPE_FALLBACKS = {
     "qwen3_8_text": "qwen3_5_text",
     "qwen3_8_moe": "qwen3_5_moe",
     "qwen3_8_moe_text": "qwen3_5_moe_text",
+    "qwen4_moe": "qwen4_exp",
+    "qwen4_moe_text": "qwen4_exp_text",
 }
 _DELTA_NORM_SUFFIXES = (
     ".input_layernorm.weight",
@@ -633,6 +635,7 @@ class MivPack:
                     and not obj.format.startswith("direct_")
                     and len(obj.shape) in (2, 3)
                     and use not in ("embedding", "mla_kv_b")
+                    and not use.startswith("qwen4_")
                     and not name.endswith(".o_a_proj")
                     and not name.endswith(".o_a_proj.weight")
                 )

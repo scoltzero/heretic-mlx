@@ -34,6 +34,7 @@ from .config import (
     ExportModifiedMode,
     HereticMLXConfig,
     Prompt,
+    validate_tokenizer_subfolder,
 )
 from .miv import MivLinear, MivPack, find_artifact, native_tools, staged_pack
 from .quant import (
@@ -271,7 +272,11 @@ class MLXModel:
                 {"trust_remote_code": True} if config.trust_remote_code else {}
             )
             artifact = find_artifact(self.model_dir)
-            if artifact is not None or config.tokenizer is not None:
+            if (
+                artifact is not None
+                or config.tokenizer is not None
+                or config.tokenizer_subfolder is not None
+            ):
                 if artifact is not None:
                     self.miv = MivPack(artifact)
                     self.model_dir = artifact.parent
@@ -292,10 +297,28 @@ class MLXModel:
                     self.model, self.model_config = mlx_load_model(
                         self.model_dir, trust_remote_code=config.trust_remote_code,
                     )
-                self.tokenizer_dir = _resolve_model_dir(config.tokenizer) if config.tokenizer else self.model_dir
+                base_tok_dir = (
+                    _resolve_model_dir(config.tokenizer)
+                    if config.tokenizer
+                    else self.model_dir
+                )
+                if config.tokenizer_subfolder is not None:
+                    subfolder = validate_tokenizer_subfolder(config.tokenizer_subfolder)
+                    sub_dir = (base_tok_dir / subfolder).resolve()
+                    if not sub_dir.is_relative_to(base_tok_dir.resolve()) or not sub_dir.is_dir():
+                        raise FileNotFoundError(
+                            f"Tokenizer subfolder {subfolder!r} not found under {base_tok_dir}"
+                        )
+                    self.tokenizer_dir = sub_dir
+                else:
+                    self.tokenizer_dir = base_tok_dir
                 self.tokenizer = mlx_load_tokenizer(
                     self.tokenizer_dir,
-                    tokenizer_config_extra=tokenizer_config,
+                    tokenizer_config_extra=(
+                        {"trust_remote_code": False}
+                        if config.tokenizer_subfolder is not None
+                        else tokenizer_config
+                    ),
                     eos_token_ids=self.model_config.get("eos_token_id", None),
                 )
             else:
@@ -1418,6 +1441,8 @@ class MLXModel:
             "video_preprocessor_config.json",
             "REVISION",
         ]
+        if self.config.processor_parts_only:
+            aux_names = [n for n in aux_names if n != "processor_config.json"]
         for name in aux_names:
             for src_dir in search_dirs:
                 src = src_dir / name

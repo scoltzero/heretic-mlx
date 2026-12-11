@@ -15,7 +15,7 @@ from typing import Any, Literal, TypeAlias
 import huggingface_hub
 from datasets import load_dataset
 from huggingface_hub.utils import HFValidationError, validate_repo_id
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator
 
 
 class ModifierKind(str, Enum):
@@ -63,6 +63,24 @@ class DatasetSpec(BaseModel):
 
 
 DatasetSpecOrList: TypeAlias = DatasetSpec | list[DatasetSpec]
+
+
+def validate_tokenizer_subfolder(value: str | None) -> str | None:
+    """Validate a relative tokenizer subfolder path (e.g. "tokenizer-compat")."""
+    if value is None:
+        return None
+    v = value.strip()
+    if not v:
+        raise ValueError("tokenizer_subfolder must be a non-empty relative path")
+    if (
+        "\\" in v
+        or Path(v).is_absolute()
+        or any(part in (".", "..") for part in Path(v).parts)
+    ):
+        raise ValueError(
+            "tokenizer_subfolder must be a relative path without absolute or . / .. segments"
+        )
+    return v
 
 
 class ScorerPluginConfig(BaseModel):
@@ -159,6 +177,8 @@ class HereticMLXConfig(BaseModel):
 
     model: str
     tokenizer: str | None = None
+    tokenizer_subfolder: str | None = None
+    processor_parts_only: bool = False
     output: str | None = None
     trust_remote_code: bool = False
     modifier: ModifierKind = ModifierKind.ARA
@@ -205,6 +225,11 @@ class HereticMLXConfig(BaseModel):
     ara: ARAConfig = Field(default_factory=ARAConfig)
     abliteration: AbliterationConfig = Field(default_factory=AbliterationConfig)
     eval: EvalConfig = Field(default_factory=EvalConfig)
+
+    @field_validator("tokenizer_subfolder")
+    @classmethod
+    def _check_tokenizer_subfolder(cls, value: str | None) -> str | None:
+        return validate_tokenizer_subfolder(value)
 
     def should_preserve_extra_weights(self) -> bool:
         if self.preserve_vision_weights is not None:

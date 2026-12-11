@@ -25,7 +25,11 @@ from heretic_mlx.config import (
     HereticMLXConfig,
     Prompt,
 )
-from heretic_mlx.model import MLXModel, _discover_layer_targets
+from heretic_mlx.model import (
+    MLXModel,
+    _discover_layer_targets,
+    _discover_layers_container,
+)
 from heretic_mlx.quant import (
     LayerResidualCapture,
     LoRABypassLinear,
@@ -303,13 +307,14 @@ def test_qwen35_mxfp4_end_to_end_ara_export_and_reload(tmp_path: Path):
     exported_cfg = json.loads((out_dir / "config.json").read_text())
     qcfg = exported_cfg["quantization"]
     assert qcfg["mode"] == "mxfp4"
-    assert "language_model.model.layers.0.linear_attn.out_proj" not in qcfg
-    assert qcfg["language_model.model.layers.2.linear_attn.out_proj"] == {
+    prefix = mlx_model._layers_prefix
+    assert f"{prefix}.0.linear_attn.out_proj" not in qcfg
+    assert qcfg[f"{prefix}.2.linear_attn.out_proj"] == {
         "group_size": 64,
         "bits": 6,
         "mode": "affine",
     }
-    assert qcfg["language_model.model.layers.3.self_attn.o_proj"] == {
+    assert qcfg[f"{prefix}.3.self_attn.o_proj"] == {
         "group_size": 64,
         "bits": 6,
         "mode": "affine",
@@ -317,9 +322,10 @@ def test_qwen35_mxfp4_end_to_end_ara_export_and_reload(tmp_path: Path):
 
     # CRITICAL: Reload exported checkpoint using vanilla mlx_lm.utils.load_model!
     reloaded_model, _ = load_model(out_dir)
-    l0_proj = reloaded_model.language_model.model.layers[0].linear_attn.out_proj
-    l2_proj = reloaded_model.language_model.model.layers[2].linear_attn.out_proj
-    l3_proj = reloaded_model.language_model.model.layers[3].self_attn.o_proj
+    reloaded_layers, _ = _discover_layers_container(reloaded_model)
+    l0_proj = reloaded_layers[0].linear_attn.out_proj
+    l2_proj = reloaded_layers[2].linear_attn.out_proj
+    l3_proj = reloaded_layers[3].self_attn.o_proj
     assert get_quant_spec(l0_proj) == QuantSpec(32, 4, "mxfp4")
     assert get_quant_spec(l2_proj) == QuantSpec(64, 6, "affine")
     assert get_quant_spec(l3_proj) == QuantSpec(64, 6, "affine")
@@ -377,11 +383,12 @@ def test_qwen35_oq_mixed_precision_mpoa_export_and_reload(tmp_path: Path):
     out_dir = tmp_path / "exported_oq_mpoa"
     mlx_model.export(out_dir, ExportModifiedMode.AUTO)
     reloaded, _ = load_model(out_dir)
+    reloaded_layers, _ = _discover_layers_container(reloaded)
     assert get_quant_spec(
-        reloaded.language_model.model.layers[1].self_attn.o_proj
+        reloaded_layers[1].self_attn.o_proj
     ) == QuantSpec(64, 4, "affine")
     assert get_quant_spec(
-        reloaded.language_model.model.layers[3].self_attn.o_proj
+        reloaded_layers[3].self_attn.o_proj
     ) == QuantSpec(64, 8, "affine")
 
 
@@ -627,7 +634,8 @@ def test_affine5_affine6_and_preserve_export_modes(tmp_path: Path):
         out_dir = tmp_path / f"exp_{mode.value}"
         mlx_model.export(out_dir, mode, keep_lora_active=True)
         reloaded, _ = load_model(out_dir)
-        assert get_quant_spec(reloaded.language_model.model.layers[2].linear_attn.out_proj) == expected_spec
+        reloaded_layers, _ = _discover_layers_container(reloaded)
+        assert get_quant_spec(reloaded_layers[2].linear_attn.out_proj) == expected_spec
         metrics = mlx_model.verify_exported_model(out_dir, prompts, mode=mode)
         assert np.isfinite(metrics["quant_kl_drift"])
         if mode == ExportModifiedMode.PRESERVE:
@@ -803,8 +811,9 @@ def test_bf16_mxfp8_and_oq5_native_support(tmp_path: Path):
         wrapper.export(out_dir, ExportModifiedMode.AUTO, keep_lora_active=True)
         reloaded, _ = load_model(out_dir)
 
-        l0 = reloaded.language_model.model.layers[0].linear_attn.out_proj
-        l1 = reloaded.language_model.model.layers[1].self_attn.o_proj
+        reloaded_layers, _ = _discover_layers_container(reloaded)
+        l0 = reloaded_layers[0].linear_attn.out_proj
+        l1 = reloaded_layers[1].self_attn.o_proj
         if fmt == "bf16":
             assert get_quant_spec(l0) is None and get_quant_spec(l1) is None
         elif fmt == "mxfp8":
