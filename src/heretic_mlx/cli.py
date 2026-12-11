@@ -26,6 +26,7 @@ from .abliteration import AbliterationModifier, AbliterationParameters
 from .ara import ARAModifier, ARAParameters
 from .config import (
     DatasetSpec,
+    DatasetSpecOrList,
     ExportModifiedMode,
     HereticMLXConfig,
     ModifierKind,
@@ -205,6 +206,15 @@ def _make_modifier(
     if config.modifier == ModifierKind.ARA:
         return ARAModifier(config, model)
     return AbliterationModifier(config, model)
+
+
+def _collect_dataset_specs(
+    config: HereticMLXConfig,
+    evaluator: Evaluator,
+) -> list[DatasetSpecOrList]:
+    """Gather every dataset spec used by the current run (active modifier + scorers)."""
+    mod_cfg = config.ara if config.modifier == ModifierKind.ARA else config.abliteration
+    return [mod_cfg.good_prompts, mod_cfg.bad_prompts, *evaluator.get_dataset_specs()]
 
 
 def _apply_raw_params(
@@ -488,6 +498,7 @@ def run_heretic_mlx(config: HereticMLXConfig) -> Path | None:
                 scores=chosen.user_attrs.get("scores", []),
                 parameters=raw_params,
                 export_dir=last_export,
+                dataset_specs=_collect_dataset_specs(config, evaluator),
             ).save(last_export / "README.md")
             return last_export
 
@@ -592,6 +603,7 @@ def run_heretic_mlx(config: HereticMLXConfig) -> Path | None:
                         modifier_name=modifier.name,
                         scores=scores_rec,
                         parameters=raw_params,
+                        dataset_specs=_collect_dataset_specs(upload_cfg, evaluator),
                     )
 
 

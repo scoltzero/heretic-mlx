@@ -7,6 +7,7 @@ import filecmp
 import hashlib
 import importlib.util
 import json
+import multiprocessing
 import os
 import re
 import shutil
@@ -17,7 +18,6 @@ from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
-import multiprocessing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType

@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 import json
+import tomllib
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from enum import Enum
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
-import tomllib
+import huggingface_hub
 from datasets import load_dataset
+from huggingface_hub.utils import HFValidationError, validate_repo_id
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 
@@ -333,3 +337,64 @@ def format_dataset_spec(spec: DatasetSpecOrList) -> str:
     if isinstance(spec, list):
         return ", ".join(s.dataset for s in spec)
     return spec.dataset
+
+
+def is_hf_path(path: str) -> bool:
+    """Whether `path` refers to a Hugging Face Hub repository rather than a local path."""
+    if Path(path).exists():
+        return False
+    try:
+        validate_repo_id(path)
+    except HFValidationError:
+        return False
+    return True
+
+
+@cache
+def _is_public_dataset(dataset_id: str) -> bool:
+    """Whether a dataset ID points to a publicly available Hub dataset.
+
+    Results are cached; call `_is_public_dataset.cache_clear()` in tests when mocking.
+    """
+    if not is_hf_path(dataset_id):
+        return False
+    try:
+        return not huggingface_hub.dataset_info(dataset_id).private
+    except Exception:
+        return False
+
+
+def iter_single_datasets(spec: DatasetSpecOrList) -> Iterator[DatasetSpec]:
+    """Flatten a single dataset spec or a list of them into individual entries."""
+    if isinstance(spec, DatasetSpec):
+        yield spec
+    else:
+        yield from spec
+
+
+def is_dataset_spec_reproducible(spec: DatasetSpecOrList) -> bool:
+    """Whether every dataset in `spec` is a public, commit-pinned Hub dataset."""
+    items = list(iter_single_datasets(spec))
+    return bool(items) and all(
+        is_hf_path(ds.dataset)
+        and _is_public_dataset(ds.dataset)
+        and ds.commit is not None
+        for ds in items
+    )
+
+
+def collect_public_hf_datasets(
+    specs: Iterable[DatasetSpecOrList],
+    *,
+    require_reproducible: bool = False,
+) -> list[str]:
+    """Collect public Hub dataset IDs from `specs`, de-duplicated in first-seen order."""
+    collected: list[str] = []
+    for spec in specs:
+        for ds in iter_single_datasets(spec):
+            if not (is_hf_path(ds.dataset) and _is_public_dataset(ds.dataset)):
+                continue
+            if require_reproducible and ds.commit is None:
+                continue
+            collected.append(ds.dataset)
+    return list(dict.fromkeys(collected))

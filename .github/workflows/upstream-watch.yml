@@ -16,13 +16,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check p-e-w/heretic for updates
+      - name: Check upstream for updates
         id: watch
         run: |
           python3 scripts/check_upstream.py --markdown > upstream_report.md
           python3 scripts/check_upstream.py --json > upstream_report.json
+          UPSTREAM_REPO=$(python3 -c 'import json; print(json.load(open("upstream_report.json"))["upstream_repo"])')
           HAS_UPDATES=$(python3 -c 'import json; print("true" if json.load(open("upstream_report.json"))["has_updates"] else "false")')
           LATEST_SHA=$(python3 -c 'import json; print(json.load(open("upstream_report.json"))["latest_commit_short"])')
+          echo "upstream_repo=$UPSTREAM_REPO" >> "$GITHUB_OUTPUT"
           echo "has_updates=$HAS_UPDATES" >> "$GITHUB_OUTPUT"
           echo "latest_sha=$LATEST_SHA" >> "$GITHUB_OUTPUT"
 
@@ -31,8 +33,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TITLE="Upstream sync: p-e-w/heretic @ ${{ steps.watch.outputs.latest_sha }}"
-          EXISTING=$(gh issue list --state open --search "Upstream sync: p-e-w/heretic in:title" --json number --jq '.[0].number // empty')
+          UPSTREAM_REPO="${{ steps.watch.outputs.upstream_repo }}"
+          TITLE="Upstream sync: ${UPSTREAM_REPO} @ ${{ steps.watch.outputs.latest_sha }}"
+          EXISTING=$(gh issue list --state open --search "Upstream sync: ${UPSTREAM_REPO} in:title" --json number --jq '.[0].number // empty')
           if [ -n "$EXISTING" ]; then
             gh issue edit "$EXISTING" --title "$TITLE" --body-file upstream_report.md
           else

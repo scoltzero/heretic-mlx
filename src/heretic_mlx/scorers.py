@@ -566,6 +566,18 @@ class Evaluator:
         ctx = ScorerContext(self.config, self.model)
         return [(e.name, e.scorer.get_score(ctx)) for e in self.entries]
 
+    def get_dataset_specs(self) -> list[DatasetSpecOrList]:
+        """Collect the dataset specifications referenced by the configured scorers."""
+        specs: list[DatasetSpecOrList] = []
+        for entry in self.entries:
+            prompts = getattr(entry.scorer.settings, "prompts", None)
+            if isinstance(prompts, DatasetSpec) or (
+                isinstance(prompts, list)
+                and all(isinstance(p, DatasetSpec) for p in prompts)
+            ):
+                specs.append(prompts)
+        return specs
+
     def objective_entries(self) -> list[ScorerEntry]:
         return [e for e in self.entries if e.config.optimization != "none"]
 

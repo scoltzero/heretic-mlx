@@ -9,7 +9,7 @@
 **Remove censorship**, suppress slop, reduce sycophancy, and more.<br>
 All in an afternoon, natively on your Mac — directly on **MIVFP4 / MIVFP4E**, **MXFP4**, **MXFP8**, **oQ**, and **BF16** weights.
 
-[![Upstream Heretic](https://img.shields.io/badge/Upstream-p--e--w%2Fheretic-black?logo=github&style=for-the-badge)](https://github.com/p-e-w/heretic)&nbsp;&nbsp;&nbsp;&nbsp;
+[![Upstream Heretic](https://img.shields.io/badge/Upstream-Vinay--Umrethe%2Fheretic-black?logo=github&style=for-the-badge)](https://github.com/Vinay-Umrethe/heretic)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Apple Silicon MLX](https://img.shields.io/badge/Apple%20Silicon-MLX%20Native-black?logo=apple&style=for-the-badge)](https://github.com/ml-explore/mlx)&nbsp;&nbsp;&nbsp;&nbsp;
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue?style=for-the-badge)](LICENSE)
 
@@ -23,7 +23,7 @@ All in an afternoon, natively on your Mac — directly on **MIVFP4 / MIVFP4E**, 
 
 [^1]: Unlike PyTorch-based abliteration tools that fall back to CPU on modern hybrid layers (such as Qwen3.5 / Qwen3.8 GatedDeltaNet) and require full-precision checkpoints or CUDA `bitsandbytes`, Heretic-MLX runs end-to-end on Apple Metal unified memory and operates **directly on quantized ninfer-metal MIVFP4 / MIVFP4E, MXFP4, MXFP8, oQ (mixed 4/5/6/8-bit affine), and BF16 weights** without duplicating base weights during optimization.
 
-**Heretic-MLX** is an Apple Silicon / MLX native port of [Heretic](https://github.com/p-e-w/heretic) (v2.2). Just like upstream Heretic, it lets you do what only corporations with access to massive computing power usually do: *Modify,* rather than merely run, language models. It does not perform expensive training; rather, it uses a collection of mathematical techniques to steer behavior based on contrasting example prompts and matching scorers.
+**Heretic-MLX** is an Apple Silicon / MLX native port of [Heretic](https://github.com/Vinay-Umrethe/heretic) (v2.2, originally created at [p-e-w/heretic](https://github.com/p-e-w/heretic)). Just like upstream Heretic, it lets you do what only corporations with access to massive computing power usually do: *Modify,* rather than merely run, language models. It does not perform expensive training; rather, it uses a collection of mathematical techniques to steer behavior based on contrasting example prompts and matching scorers.
 
 Heretic-MLX can, depending on the configuration:
 
@@ -112,7 +112,7 @@ On `Qwen3.8-27B-MIVFP4e` (`64` hybrid GDN + Attention layers, `128` `mivfp4_gaus
 
 ## Usage
 
-Prepare an Apple Silicon Mac (M1/M2/M3/M4/M5) with Python 3.10+ and [`uv`](https://docs.astral.sh/uv/). Then run:
+Prepare an Apple Silicon Mac (M1/M2/M3/M4/M5) with Python 3.11+ and [`uv`](https://docs.astral.sh/uv/). Then run:
 
 ```sh
 git clone https://github.com/scoltzero/heretic-mlx.git
@@ -208,9 +208,9 @@ uv run heretic-mlx --reproduce path/to/reproduce/reproduce.json -o ./reproduced-
 After export, Heretic-MLX verifies the SHA256 hashes of every exported `.safetensors` shard, `.miv` artifact, `model_pack.json`, rotation basis, and `config.json` against the manifest (verified 4/4 byte-for-byte SHA256 match on M5 Ultra with both `Qwen3.8-27B MXFP4` and `Qwen3.8-27B-MIVFP4e`).
 
 
-## Tracking Upstream `p-e-w/heretic`
+## Tracking Upstream `Vinay-Umrethe/heretic`
 
-Because upstream [`p-e-w/heretic`](https://github.com/p-e-w/heretic) explicitly keeps mainline focused on PyTorch/Transformers ([PR #226](https://github.com/p-e-w/heretic/pull/226)), `heretic-mlx` is maintained as an independent Apple Silicon sibling repository and tracks its exact upstream baseline in [`UPSTREAM.json`](UPSTREAM.json).
+Following the archival of the original [`p-e-w/heretic`](https://github.com/p-e-w/heretic) repository ([#601](https://github.com/p-e-w/heretic/issues/601)), and because upstream Heretic explicitly keeps mainline focused on PyTorch/Transformers ([PR #226](https://github.com/p-e-w/heretic/pull/226)), `heretic-mlx` is maintained as an independent Apple Silicon sibling repository and tracks the active community continuation at [`Vinay-Umrethe/heretic`](https://github.com/Vinay-Umrethe/heretic) in [`UPSTREAM.json`](UPSTREAM.json).
 
 You can check for new upstream releases or commits and map every changed upstream file to its `heretic-mlx` porting target at any time:
 
@@ -218,14 +218,14 @@ You can check for new upstream releases or commits and map every changed upstrea
 python3 scripts/check_upstream.py --markdown
 ```
 
-A scheduled GitHub Actions workflow ([`.github/workflows/upstream-watch.yml`](.github/workflows/upstream-watch.yml)) also checks `p-e-w/heretic` daily and opens/updates a tracking issue whenever new upstream commits or releases arrive.
+A scheduled GitHub Actions workflow ([`.github/workflows/upstream-watch.yml`](.github/workflows/upstream-watch.yml)) also checks `Vinay-Umrethe/heretic` daily and opens/updates a tracking issue whenever new upstream commits or releases arrive.
 
 
 ## Acknowledgments
 
 Heretic-MLX is directly inspired by and ported from:
 
-* **[Heretic](https://github.com/p-e-w/heretic)** by Philipp Emanuel Weidmann and contributors — all core algorithms (ARA, MPOA, Optuna TPE multi-objective search, scorer plugins, presets, and reproducibility design) originate from upstream Heretic.
+* **[Heretic](https://github.com/p-e-w/heretic)** by Philipp Emanuel Weidmann and contributors, and the active community continuation at **[Vinay-Umrethe/heretic](https://github.com/Vinay-Umrethe/heretic)** — all core algorithms (ARA, MPOA, Optuna TPE multi-objective search, scorer plugins, presets, and reproducibility design) originate from upstream Heretic.
 * **[MLX](https://github.com/ml-explore/mlx)** and **[mlx-lm](https://github.com/ml-explore/mlx-lm)** by Apple Machine Learning Research.
 * [The original abliteration paper *(Arditi et al. 2024)*](https://arxiv.org/abs/2406.11717), [Maxime Labonne's article on abliteration](https://huggingface.co/blog/mlabonne/abliteration), and Jim Lai's articles on [projected](https://huggingface.co/blog/grimjim/projected-abliteration) and [norm-preserving biprojected abliteration](https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration).
 

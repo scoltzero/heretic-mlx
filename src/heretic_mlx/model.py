@@ -11,7 +11,7 @@ import re
 import shutil
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from os.path import commonprefix
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -47,7 +47,7 @@ console = Console()
 
 
 def _strftime_fixed_date(fmt: str) -> str:
-    return datetime(2026, 1, 1, tzinfo=timezone.utc).strftime(fmt)
+    return datetime(2026, 1, 1, tzinfo=UTC).strftime(fmt)
 
 
 def chat_template_supports_system_role(tokenizer: Any) -> bool:

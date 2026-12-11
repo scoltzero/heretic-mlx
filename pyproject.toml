@@ -1,10 +1,10 @@
 [project]
 name = "heretic-mlx"
-version = "0.1.0"
+version = "2.2.0"
 description = "MLX-native Heretic 2.2 (ARA + MPOA) for Apple Silicon with MXFP4 and oQ support"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "datasets>=3.0",
     "huggingface-hub>=0.26",
@@ -29,7 +29,7 @@ dev = ["pytest>=8.0", "ruff>=0.15"]
 Homepage = "https://github.com/scoltzero/heretic-mlx"
 Repository = "https://github.com/scoltzero/heretic-mlx"
 Issues = "https://github.com/scoltzero/heretic-mlx/issues"
-Upstream = "https://github.com/p-e-w/heretic"
+Upstream = "https://github.com/Vinay-Umrethe/heretic"
 
 [project.scripts]
 heretic-mlx = "heretic_mlx.cli:main"

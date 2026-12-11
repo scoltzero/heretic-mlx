@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Detect new releases and commits in upstream p-e-w/heretic and map porting targets for heretic-mlx."""
+"""Detect new releases and commits in upstream Vinay-Umrethe/heretic and map porting targets for heretic-mlx."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM_META_PATH = REPO_ROOT / "UPSTREAM.json"
 DEFAULT_LOCAL_UPSTREAM = REPO_ROOT.parent / "heretic"
 
-# Map upstream p-e-w/heretic paths to corresponding heretic-mlx modules
+# Map upstream Vinay-Umrethe/heretic paths to corresponding heretic-mlx modules
 PORTING_MAP: list[tuple[str, str]] = [
     ("src/heretic/modifiers/ara.py", "src/heretic_mlx/ara.py"),
     ("src/heretic/modifiers/abliteration.py", "src/heretic_mlx/abliteration.py"),
@@ -155,7 +155,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"## Upstream Updates Detected in `{report['upstream_repo']}`",
         "",
         f"- **Synced baseline**: `{report['synced_tag']}` (`{report['synced_commit']}`)",
-        f"- **Latest release**: `{report['latest_release']}`",
+        f"- **Latest release**: `{report['latest_release'] or 'none'}`",
         f"- **Latest `master` commit**: `{report['latest_commit_short']}` (`+{report['ahead_by']}` commits)",
         "",
     ]
@@ -188,7 +188,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Check upstream p-e-w/heretic for new releases and commits to port."
+        description="Check upstream Vinay-Umrethe/heretic for new releases and commits to port."
     )
     parser.add_argument("--json", action="store_true", help="Output raw JSON report")
     parser.add_argument("--markdown", action="store_true", help="Output Markdown report")
@@ -201,7 +201,7 @@ def main() -> None:
         "--local-upstream",
         type=Path,
         default=DEFAULT_LOCAL_UPSTREAM,
-        help="Path to local parallel p-e-w/heretic clone",
+        help="Path to local parallel Vinay-Umrethe/heretic clone",
     )
     parser.add_argument(
         "--mark-synced",
